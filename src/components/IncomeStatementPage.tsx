@@ -48,7 +48,8 @@ import {
   Eye,
   ArrowUp,
   ArrowDown,
-  ArrowRight
+  ArrowRight,
+  Info
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { calculateSaleCogs } from '../services/sales';
@@ -101,6 +102,118 @@ function formatPKRShort(val: number): string {
   if (Math.abs(num) >= 1000000) return `₨ ${(num / 1000000).toFixed(2)}M`;
   if (Math.abs(num) >= 1000) return `₨ ${(num / 1000).toFixed(1)}k`;
   return `₨ ${Math.round(num).toLocaleString('en-PK')}`;
+}
+
+/**
+ * Safely parses any date string (ISO timestamp, YYYY-MM-DD, or Date instance)
+ * into a local calendar timestamp for accurate boundary matching without timezone skews.
+ */
+function parseToCalendarTimestamp(dateVal?: string | Date | null): number {
+  if (!dateVal) return 0;
+  if (dateVal instanceof Date) return dateVal.getTime();
+  const s = String(dateVal).trim();
+  if (!s) return 0;
+  // If date-only string "YYYY-MM-DD", treat as midday local time
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const [y, m, d] = s.split('-').map(Number);
+    return new Date(y, m - 1, d, 12, 0, 0, 0).getTime();
+  }
+  const parsed = new Date(s);
+  return isNaN(parsed.getTime()) ? 0 : parsed.getTime();
+}
+
+/**
+ * Accurately determines if a transaction date falls inclusively within the period boundaries.
+ */
+function isDateInRange(dateVal: string | Date | undefined | null, sDate: Date, eDate: Date): boolean {
+  if (!dateVal) return false;
+  const ts = parseToCalendarTimestamp(dateVal);
+  if (ts <= 0) return false;
+  return ts >= sDate.getTime() && ts <= eDate.getTime();
+}
+
+/**
+ * Formats a Date object to YYYY-MM-DD using local calendar year, month, and day
+ */
+function formatDateToLocalYMD(d: Date): string {
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Returns true if a payment method corresponds to physical drawer cash (Cash, Split, Counter, etc.)
+ * versus electronic/banking channels (Bank Transfer, Raast, Cheque, Online).
+ */
+function isPhysicalPaymentMethod(method?: string | null): boolean {
+  if (!method) return true; // Default retail checkout is cash
+  const m = method.trim().toLowerCase();
+  if (
+    m.includes('bank') ||
+    m.includes('raast') ||
+    m.includes('cheque') ||
+    m.includes('check') ||
+    m.includes('online') ||
+    m.includes('transfer') ||
+    m.includes('card')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Safely normalizes and matches reference IDs across sales and customer ledgers
+ */
+function isMatchingSaleRef(ref?: string, saleId?: string, invoiceNum?: string): boolean {
+  if (!ref) return false;
+  const cleanRef = String(ref).trim().toLowerCase().replace(/^[#\s]+/, '');
+  if (!cleanRef) return false;
+  if (saleId && cleanRef === String(saleId).trim().toLowerCase().replace(/^[#\s]+/, '')) return true;
+  if (invoiceNum && cleanRef === String(invoiceNum).trim().toLowerCase().replace(/^[#\s]+/, '')) return true;
+  const refDigits = cleanRef.replace(/\D/g, '');
+  const saleDigits = (saleId || invoiceNum || '').replace(/\D/g, '');
+  if (refDigits && saleDigits && refDigits === saleDigits) return true;
+  return false;
+}
+
+/**
+ * Safely normalizes and matches reference IDs across purchases and vendor ledgers
+ */
+function isMatchingBillRef(ref?: string, purchaseId?: string, billNum?: string): boolean {
+  if (!ref) return false;
+  const cleanRef = String(ref).trim().toLowerCase().replace(/^[#\s]+/, '');
+  if (!cleanRef) return false;
+  if (purchaseId && cleanRef === String(purchaseId).trim().toLowerCase().replace(/^[#\s]+/, '')) return true;
+  if (billNum && cleanRef === String(billNum).trim().toLowerCase().replace(/^[#\s]+/, '')) return true;
+  const refDigits = cleanRef.replace(/\D/g, '');
+  const billDigits = (billNum || purchaseId || '').replace(/\D/g, '');
+  if (refDigits && billDigits && refDigits === billDigits) return true;
+  return false;
+}
+
+/**
+ * Formats a transaction date safely without timezone shift, returning both date and time display strings
+ */
+function formatTransactionDateTime(dateVal?: string | Date | null): { dateStr: string; timeStr: string } {
+  if (!dateVal) return { dateStr: '—', timeStr: '' };
+  const s = String(dateVal).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const [y, m, d] = s.split('-').map(Number);
+    const dObj = new Date(y, m - 1, d);
+    return {
+      dateStr: dObj.toLocaleDateString('en-PK', { month: 'short', day: 'numeric', year: 'numeric' }),
+      timeStr: 'Counter Day Entry',
+    };
+  }
+  const ts = parseToCalendarTimestamp(dateVal);
+  if (ts <= 0) return { dateStr: String(dateVal), timeStr: '' };
+  const dObj = new Date(ts);
+  return {
+    dateStr: dObj.toLocaleDateString('en-PK', { month: 'short', day: 'numeric', year: 'numeric' }),
+    timeStr: dObj.toLocaleTimeString('en-PK', { hour: '2-digit', minute: '2-digit' }),
+  };
 }
 
 export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
@@ -174,94 +287,108 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
 
     switch (period) {
       case 'today':
-        start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
-        end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59);
-        prevStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 0, 0, 0);
-        prevEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 23, 59, 59);
+        start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+        end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+        prevStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 0, 0, 0, 0);
+        prevEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 23, 59, 59, 999);
         label = `Today (${now.toLocaleDateString('en-PK', { month: 'short', day: 'numeric', year: 'numeric' })})`;
         prevLabel = 'Yesterday';
         break;
       case 'yesterday': {
         const yest = new Date(now);
         yest.setDate(yest.getDate() - 1);
-        start = new Date(yest.getFullYear(), yest.getMonth(), yest.getDate(), 0, 0, 0);
-        end = new Date(yest.getFullYear(), yest.getMonth(), yest.getDate(), 23, 59, 59);
-        prevStart = new Date(yest.getFullYear(), yest.getMonth(), yest.getDate() - 1, 0, 0, 0);
-        prevEnd = new Date(yest.getFullYear(), yest.getMonth(), yest.getDate() - 1, 23, 59, 59);
+        start = new Date(yest.getFullYear(), yest.getMonth(), yest.getDate(), 0, 0, 0, 0);
+        end = new Date(yest.getFullYear(), yest.getMonth(), yest.getDate(), 23, 59, 59, 999);
+        prevStart = new Date(yest.getFullYear(), yest.getMonth(), yest.getDate() - 1, 0, 0, 0, 0);
+        prevEnd = new Date(yest.getFullYear(), yest.getMonth(), yest.getDate() - 1, 23, 59, 59, 999);
         label = `Yesterday (${start.toLocaleDateString('en-PK', { month: 'short', day: 'numeric', year: 'numeric' })})`;
         prevLabel = 'Day Before Yesterday';
         break;
       }
       case 'this_week': {
-        const day = now.getDay();
-        const diff = now.getDate() - day + (day === 0 ? -6 : 1);
-        start = new Date(now.setDate(diff));
-        start.setHours(0, 0, 0, 0);
-        end = new Date();
+        const tempNow = new Date(now);
+        const day = tempNow.getDay();
+        const diff = tempNow.getDate() - day + (day === 0 ? -6 : 1);
+        const startOfWeek = new Date(tempNow);
+        startOfWeek.setDate(diff);
+        startOfWeek.setHours(0, 0, 0, 0);
+        start = startOfWeek;
+        end = new Date(now);
         end.setHours(23, 59, 59, 999);
         prevStart = new Date(start);
         prevStart.setDate(prevStart.getDate() - 7);
+        prevStart.setHours(0, 0, 0, 0);
         prevEnd = new Date(start);
         prevEnd.setDate(prevEnd.getDate() - 1);
+        prevEnd.setHours(23, 59, 59, 999);
         label = 'This Week';
         prevLabel = 'Last Week';
         break;
       }
       case 'this_month':
-        start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
-        end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59);
-        prevStart = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0);
-        prevEnd = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59);
+        start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+        end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
+        prevStart = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0, 0);
+        prevEnd = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999);
         label = `${now.toLocaleString('default', { month: 'long' })} ${now.getFullYear()}`;
         prevLabel = `${prevStart.toLocaleString('default', { month: 'long' })} ${prevStart.getFullYear()}`;
         break;
       case 'last_month':
-        start = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0);
-        end = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59);
-        prevStart = new Date(now.getFullYear(), now.getMonth() - 2, 1, 0, 0, 0);
-        prevEnd = new Date(now.getFullYear(), now.getMonth() - 1, 0, 23, 59, 59);
+        start = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0, 0);
+        end = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999);
+        prevStart = new Date(now.getFullYear(), now.getMonth() - 2, 1, 0, 0, 0, 0);
+        prevEnd = new Date(now.getFullYear(), now.getMonth() - 1, 0, 23, 59, 59, 999);
         label = `${start.toLocaleString('default', { month: 'long' })} ${start.getFullYear()}`;
         prevLabel = `${prevStart.toLocaleString('default', { month: 'long' })} ${prevStart.getFullYear()}`;
         break;
       case 'this_quarter': {
         const q = Math.floor(now.getMonth() / 3);
-        start = new Date(now.getFullYear(), q * 3, 1, 0, 0, 0);
-        end = new Date(now.getFullYear(), (q + 1) * 3, 0, 23, 59, 59);
-        prevStart = new Date(now.getFullYear(), (q - 1) * 3, 1, 0, 0, 0);
-        prevEnd = new Date(now.getFullYear(), q * 3, 0, 23, 59, 59);
+        start = new Date(now.getFullYear(), q * 3, 1, 0, 0, 0, 0);
+        end = new Date(now.getFullYear(), (q + 1) * 3, 0, 23, 59, 59, 999);
+        prevStart = new Date(now.getFullYear(), (q - 1) * 3, 1, 0, 0, 0, 0);
+        prevEnd = new Date(now.getFullYear(), q * 3, 0, 23, 59, 59, 999);
         label = `Q${q + 1} ${now.getFullYear()}`;
         prevLabel = `Q${q === 0 ? 4 : q} ${q === 0 ? now.getFullYear() - 1 : now.getFullYear()}`;
         break;
       }
       case 'this_year':
-        start = new Date(now.getFullYear(), 0, 1, 0, 0, 0);
-        end = new Date(now.getFullYear(), 11, 31, 23, 59, 59);
-        prevStart = new Date(now.getFullYear() - 1, 0, 1, 0, 0, 0);
-        prevEnd = new Date(now.getFullYear() - 1, 11, 31, 23, 59, 59);
+        start = new Date(now.getFullYear(), 0, 1, 0, 0, 0, 0);
+        end = new Date(now.getFullYear(), 11, 31, 23, 59, 59, 999);
+        prevStart = new Date(now.getFullYear() - 1, 0, 1, 0, 0, 0, 0);
+        prevEnd = new Date(now.getFullYear() - 1, 11, 31, 23, 59, 59, 999);
         label = `Fiscal Year ${now.getFullYear()}`;
         prevLabel = `Fiscal Year ${now.getFullYear() - 1}`;
         break;
       case 'last_year':
-        start = new Date(now.getFullYear() - 1, 0, 1, 0, 0, 0);
-        end = new Date(now.getFullYear() - 1, 11, 31, 23, 59, 59);
-        prevStart = new Date(now.getFullYear() - 2, 0, 1, 0, 0, 0);
-        prevEnd = new Date(now.getFullYear() - 2, 11, 31, 23, 59, 59);
+        start = new Date(now.getFullYear() - 1, 0, 1, 0, 0, 0, 0);
+        end = new Date(now.getFullYear() - 1, 11, 31, 23, 59, 59, 999);
+        prevStart = new Date(now.getFullYear() - 2, 0, 1, 0, 0, 0, 0);
+        prevEnd = new Date(now.getFullYear() - 2, 11, 31, 23, 59, 59, 999);
         label = `Fiscal Year ${now.getFullYear() - 1}`;
         prevLabel = `Fiscal Year ${now.getFullYear() - 2}`;
         break;
       case 'all_time':
-        start = new Date(2020, 0, 1, 0, 0, 0);
-        end = new Date(2035, 11, 31, 23, 59, 59);
-        prevStart = new Date(2020, 0, 1);
-        prevEnd = new Date(2035, 11, 31);
+        start = new Date(2020, 0, 1, 0, 0, 0, 0);
+        end = new Date(2035, 11, 31, 23, 59, 59, 999);
+        prevStart = new Date(2020, 0, 1, 0, 0, 0, 0);
+        prevEnd = new Date(2035, 11, 31, 23, 59, 59, 999);
         label = 'All Time Records';
         prevLabel = 'N/A';
         break;
       case 'custom':
-        if (customStartDate) start = new Date(`${customStartDate}T00:00:00`);
-        else start = new Date(2020, 0, 1);
-        if (customEndDate) end = new Date(`${customEndDate}T23:59:59`);
-        else end = new Date();
+        if (customStartDate) {
+          const [sy, sm, sd] = customStartDate.split('-').map(Number);
+          start = new Date(sy, sm - 1, sd, 0, 0, 0, 0);
+        } else {
+          start = new Date(2020, 0, 1, 0, 0, 0, 0);
+        }
+        if (customEndDate) {
+          const [ey, em, ed] = customEndDate.split('-').map(Number);
+          end = new Date(ey, em - 1, ed, 23, 59, 59, 999);
+        } else {
+          end = new Date();
+          end.setHours(23, 59, 59, 999);
+        }
         prevStart = new Date(start);
         prevEnd = new Date(end);
         label = `${customStartDate || 'Start'} to ${customEndDate || 'End'}`;
@@ -272,12 +399,12 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
     return {
       start,
       end,
-      startStr: start.toISOString().split('T')[0],
-      endStr: end.toISOString().split('T')[0],
+      startStr: formatDateToLocalYMD(start),
+      endStr: formatDateToLocalYMD(end),
       prevStart,
       prevEnd,
-      prevStartStr: prevStart.toISOString().split('T')[0],
-      prevEndStr: prevEnd.toISOString().split('T')[0],
+      prevStartStr: formatDateToLocalYMD(prevStart),
+      prevEndStr: formatDateToLocalYMD(prevEnd),
       label,
       prevLabel,
     };
@@ -285,21 +412,11 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
 
   // Helper to compute income statement metrics for a specific date range
   const calculateStatementForDates = (sDate: Date, eDate: Date) => {
-    const isTarget = (dateStr?: string) => {
-      if (!dateStr) return false;
-      try {
-        const d = new Date(dateStr);
-        return d >= sDate && d <= eDate;
-      } catch {
-        return false;
-      }
-    };
-
-    const targetSales = sales.filter(s => isTarget(s.date || s.createdAt));
-    const targetPurchases = purchases.filter(p => isTarget(p.date || p.createdAt));
-    const targetCustomerReturns = customerReturns.filter(r => isTarget(r.date || (r as any).returnDate || r.createdAt));
-    const targetVendorReturns = vendorReturns.filter(r => isTarget(r.date || (r as any).returnDate || r.createdAt));
-    const targetExpenses = expenses.filter(e => isTarget(e.date || e.createdAt));
+    const targetSales = sales.filter(s => isDateInRange(s.date || s.createdAt, sDate, eDate));
+    const targetPurchases = purchases.filter(p => isDateInRange(p.date || p.createdAt, sDate, eDate));
+    const targetCustomerReturns = customerReturns.filter(r => isDateInRange(r.date || (r as any).returnDate || r.createdAt, sDate, eDate));
+    const targetVendorReturns = vendorReturns.filter(r => isDateInRange(r.date || (r as any).returnDate || r.createdAt, sDate, eDate));
+    const targetExpenses = expenses.filter(e => isDateInRange(e.date || e.createdAt, sDate, eDate));
 
     // Execute standard calculation engine
     const metrics = calculateUnifiedMetrics({
@@ -352,10 +469,7 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
 
   // Advanced Financial & Supplier Distribution Breakdown
   const advancedBreakdown = useMemo(() => {
-    const targetSales = sales.filter(s => {
-      const d = new Date(s.date || s.createdAt);
-      return d >= dateBoundaries.start && d <= dateBoundaries.end;
-    });
+    const targetSales = sales.filter(s => isDateInRange(s.date || s.createdAt, dateBoundaries.start, dateBoundaries.end));
 
     const prodMap = buildProductLookupMap(products);
     const vendorMap = new Map<string, { id: string; name: string; revenueGenerated: number; itemsSold: number; currentPayable: number }>();
@@ -431,15 +545,25 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
     // 1. Direct Sales Counter Checkout Cash
     for (const s of sales) {
       const saleDate = s.date || s.createdAt || new Date().toISOString();
-      const isCash = !s.paymentMethod || s.paymentMethod === 'Cash' || s.paymentMethod === 'Split';
+      const rawRecv = Number(s.amountReceived) || 0;
+      if (rawRecv <= 0) continue;
 
       // Check if customer ledger has separate payment entries referencing this sale
+      // Exclude credit notes from returns (CLE-CR-...) which are non-cash accounting adjustments!
       const linkedCustLedgerPayments = (customerLedger || [])
-        .filter(e => (e.referenceId === s.id || e.billNumber === s.id) && e.type === 'payment_received')
+        .filter(e => 
+          (isMatchingSaleRef(e.referenceId, s.id, (s as any).invoiceNumber) || isMatchingSaleRef(e.billNumber, s.id, (s as any).invoiceNumber)) && 
+          e.type === 'payment_received' &&
+          !e.id.startsWith('CLE-CR-') &&
+          !(e.entryCode && e.entryCode.toLowerCase().includes('credit note')) &&
+          !(e.description && e.description.toLowerCase().includes('credit note'))
+        )
         .reduce((sum, e) => sum + (Number(e.amount ?? e.credit) || 0), 0);
 
-      const checkoutReceived = Math.max(0, (Number(s.amountReceived) || 0) - linkedCustLedgerPayments);
+      const checkoutReceived = Math.max(0, rawRecv - linkedCustLedgerPayments);
       if (checkoutReceived > 0) {
+        // If sale was partial or credit, any checkout cash received at the counter is physical cash
+        const payMethod = s.paymentMethod && s.paymentMethod !== 'Credit' ? s.paymentMethod : 'Cash';
         list.push({
           id: `sale-cash-${s.id}`,
           date: saleDate,
@@ -448,70 +572,89 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
           description: `Cash received at counter for Invoice #${s.id}`,
           entityName: s.customerName || 'Walk-in Customer',
           referenceId: s.id,
-          paymentMethod: s.paymentMethod || 'Cash',
+          paymentMethod: payMethod,
           amount: checkoutReceived,
-          isPhysicalCash: isCash,
+          isPhysicalCash: isPhysicalPaymentMethod(payMethod),
         });
       }
     }
 
-    // 2. Customer Ledger Payments (Collections / Debt Recovery)
+    // 2. Customer Ledger Payments (Collections / Debt Recovery & Cash Refunds)
     for (const cle of (customerLedger || [])) {
+      // Exclude non-cash credit notes and return adjustments!
+      const isCreditNote = 
+        cle.id.startsWith('CLE-CR-') || 
+        (cle.entryCode && cle.entryCode.toLowerCase().includes('credit note')) ||
+        (cle.description && cle.description.toLowerCase().includes('credit note')) ||
+        (cle.description && cle.description.toLowerCase().includes('sales return'));
+
+      if (isCreditNote) continue;
+
       if (cle.type === 'payment_received') {
         const amt = Number(cle.amount ?? cle.credit) || 0;
         if (amt > 0) {
-          const isCash = !cle.paymentMethod || cle.paymentMethod === 'Cash';
+          const payMethod = cle.paymentMethod || 'Cash';
           list.push({
             id: cle.id,
             date: cle.date || cle.createdAt || new Date().toISOString(),
             type: 'inflow',
             category: 'Customer Debt Collection',
-            description: cle.description || `Customer payment received (${cle.entryCode || 'Payment'})`,
+            description: cle.description || `Customer recovery payment (${cle.entryCode || 'Payment'})`,
             entityName: cle.customerName || 'Customer',
             referenceId: cle.billNumber || cle.referenceId || cle.id,
-            paymentMethod: cle.paymentMethod || 'Cash',
+            paymentMethod: payMethod,
             amount: amt,
-            isPhysicalCash: isCash,
+            isPhysicalCash: isPhysicalPaymentMethod(payMethod),
           });
         }
       } else if (cle.type === 'cash_refund') {
-        const amt = Number(cle.amount ?? cle.debit) || 0;
-        if (amt > 0) {
-          list.push({
-            id: cle.id,
-            date: cle.date || cle.createdAt || new Date().toISOString(),
-            type: 'outflow',
-            category: 'Customer Cash Refund',
-            description: cle.description || `Cash refund paid to customer (${cle.entryCode || 'Refund'})`,
-            entityName: cle.customerName || 'Customer',
-            referenceId: cle.billNumber || cle.referenceId || cle.id,
-            paymentMethod: cle.paymentMethod || 'Cash',
-            amount: amt,
-            isPhysicalCash: true,
-          });
+        // Prevent duplicate outflow if already explicitly recorded in customerReturns
+        const isLinkedToCustomerReturn = customerReturns.some(cr =>
+          (cr.id && (cle.referenceId === cr.id || cle.id.includes(cr.id))) ||
+          (cr.returnNumber && (cle.billNumber === cr.returnNumber || cle.referenceId === cr.returnNumber))
+        );
+
+        if (!isLinkedToCustomerReturn) {
+          const amt = Number(cle.amount ?? cle.debit) || 0;
+          if (amt > 0) {
+            const payMethod = cle.paymentMethod || 'Cash';
+            list.push({
+              id: cle.id,
+              date: cle.date || cle.createdAt || new Date().toISOString(),
+              type: 'outflow',
+              category: 'Customer Cash Refund',
+              description: cle.description || `Cash refund paid to customer (${cle.entryCode || 'Refund'})`,
+              entityName: cle.customerName || 'Customer',
+              referenceId: cle.billNumber || cle.referenceId || cle.id,
+              paymentMethod: payMethod,
+              amount: amt,
+              isPhysicalCash: isPhysicalPaymentMethod(payMethod),
+            });
+          }
         }
       }
     }
 
     // 3. Customer Returns (Cash Refunds on returns and Restock Fees)
     for (const cr of customerReturns) {
-      const isCashRefund = cr.refundMethod === 'cash' || (cr as any).settlementMethod === 'cash';
+      const isCashRefund = cr.refundMethod === 'cash_refund' || cr.refundMethod === ('cash' as any);
+      const isBankRefund = cr.refundMethod === 'bank_refund';
       const refundAmt = Number(cr.totalRefundAmount ?? (cr as any).totalReturnAmount ?? 0);
       const feeAmt = Number(cr.deductionOrRestockFee ?? (cr as any).restockFee ?? 0);
       const crDate = cr.date || (cr as any).returnDate || cr.createdAt || new Date().toISOString();
 
-      if (isCashRefund && refundAmt > 0) {
+      if ((isCashRefund || isBankRefund) && refundAmt > 0) {
         list.push({
           id: `cr-refund-${cr.id}`,
           date: crDate,
           type: 'outflow',
           category: 'Customer Return Refund',
-          description: `Cash refund paid on Return Voucher #${cr.returnNumber || cr.id}`,
+          description: `${isCashRefund ? 'Cash' : 'Bank'} refund paid on Return Voucher #${cr.returnNumber || cr.id}`,
           entityName: cr.customerName || 'Customer',
           referenceId: cr.returnNumber || cr.id,
-          paymentMethod: 'Cash',
+          paymentMethod: isCashRefund ? 'Cash' : 'Bank Transfer',
           amount: refundAmt,
-          isPhysicalCash: true,
+          isPhysicalCash: isCashRefund,
         });
       }
 
@@ -531,11 +674,42 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
       }
     }
 
-    // 4. Operating Expenses
+    // 4. Vendor Returns (Cash Refunds Received from Suppliers)
+    for (const vr of vendorReturns) {
+      const isCashRefund = vr.settlementMethod === 'cash_refund';
+      const isBankRefund = vr.settlementMethod === 'bank_refund';
+      const refundAmt = Number(vr.totalAmount ?? (vr as any).subtotal ?? 0);
+      const vrDate = vr.date || (vr as any).returnDate || vr.createdAt || new Date().toISOString();
+
+      if ((isCashRefund || isBankRefund) && refundAmt > 0) {
+        // Prevent duplicate if already explicitly recorded in vendorLedger
+        const alreadyInLedger = (vendorLedger || []).some(e => 
+          (isMatchingBillRef(e.referenceId, vr.id, vr.returnNumber) || isMatchingBillRef(e.billNumber, vr.id, vr.returnNumber) || e.id === `VLE-VR-${vr.id}`) &&
+          (e.type === 'cash_received' || (e.type as string) === 'credit')
+        );
+
+        if (!alreadyInLedger) {
+          list.push({
+            id: `vr-refund-${vr.id}`,
+            date: vrDate,
+            type: 'inflow',
+            category: 'Vendor Cash Refund',
+            description: `${isCashRefund ? 'Cash' : 'Bank'} refund received from supplier on Return #${vr.returnNumber || vr.id}`,
+            entityName: vr.vendorName || 'Supplier',
+            referenceId: vr.returnNumber || vr.id,
+            paymentMethod: isCashRefund ? 'Cash' : 'Bank Transfer',
+            amount: refundAmt,
+            isPhysicalCash: isCashRefund,
+          });
+        }
+      }
+    }
+
+    // 5. Operating Expenses
     for (const exp of expenses) {
       const amt = Number(exp.amount) || 0;
       if (amt > 0) {
-        const isCash = !exp.paymentMethod || exp.paymentMethod === 'Cash';
+        const payMethod = exp.paymentMethod || 'Cash';
         list.push({
           id: exp.id,
           date: exp.date || exp.createdAt || new Date().toISOString(),
@@ -544,45 +718,68 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
           description: `${exp.title}${exp.paidTo ? ` • Paid to: ${exp.paidTo}` : ''}`,
           entityName: exp.paidTo || exp.category,
           referenceId: exp.expenseNumber || exp.receiptNumber || exp.id,
-          paymentMethod: exp.paymentMethod || 'Cash',
+          paymentMethod: payMethod,
           amount: amt,
-          isPhysicalCash: isCash,
+          isPhysicalCash: isPhysicalPaymentMethod(payMethod),
         });
       }
     }
 
-    // 5. Purchases (Cash paid at purchase receiving)
+    // 6. Purchases (Cash paid at purchase receiving)
     for (const pur of purchases) {
       const purDate = pur.date || pur.createdAt || new Date().toISOString();
-      const isCash = !pur.paymentMethod || pur.paymentMethod === 'Cash';
+      const rawPaid = Number(pur.amountPaid) || 0;
+      if (rawPaid <= 0) continue;
 
+      // Check if vendor ledger has separate cash_sent payment entries referencing this purchase
+      // (Exclude debit notes VLE-VR-... and adjustment entries)
       const linkedVendorPayments = (vendorLedger || [])
-        .filter(e => (e.referenceId === pur.id || e.billNumber === pur.billNumber) && (e.type === 'cash_sent' || (e.type as string) === 'debit'))
+        .filter(e => 
+          (isMatchingBillRef(e.referenceId, pur.id, pur.billNumber) || isMatchingBillRef(e.billNumber, pur.id, pur.billNumber)) && 
+          (e.type === 'cash_sent' || (e.type as string) === 'debit') &&
+          !e.id.startsWith('VLE-VR-') &&
+          !(e.entryCode && e.entryCode.toLowerCase().includes('debit note')) &&
+          !(e.description && e.description.toLowerCase().includes('debit note'))
+        )
         .reduce((sum, e) => sum + (Number(e.amount ?? e.debit) || 0), 0);
 
-      const checkoutPaid = Math.max(0, (Number(pur.amountPaid) || 0) - linkedVendorPayments);
+      const checkoutPaid = Math.max(0, rawPaid - linkedVendorPayments);
       if (checkoutPaid > 0) {
+        const payMethod = pur.paymentMethod || 'Cash';
         list.push({
           id: `pur-pay-${pur.id}`,
           date: purDate,
           type: 'outflow',
           category: 'Purchase Bill Payment',
-          description: `Cash paid on purchase bill #${pur.billNumber || pur.id}`,
+          description: `Payment made on purchase bill #${pur.billNumber || pur.id}`,
           entityName: pur.vendorName || 'Supplier',
           referenceId: pur.billNumber || pur.id,
-          paymentMethod: pur.paymentMethod || 'Cash',
+          paymentMethod: payMethod,
           amount: checkoutPaid,
-          isPhysicalCash: isCash,
+          isPhysicalCash: isPhysicalPaymentMethod(payMethod),
         });
       }
     }
 
-    // 6. Vendor Ledger (Cash sent to suppliers or cash refunds received from suppliers)
+    // 7. Vendor Ledger (Cash sent to suppliers or cash refunds received from suppliers)
     for (const vle of (vendorLedger || [])) {
+      // Exclude non-cash Debit Notes and return adjustments!
+      const isDebitNote = 
+        vle.id.startsWith('VLE-VR-') || 
+        (vle.entryCode && vle.entryCode.toLowerCase().includes('debit note')) ||
+        (vle.description && vle.description.toLowerCase().includes('debit note')) ||
+        (vle.description && vle.description.toLowerCase().includes('purchase return'));
+
+      if (isDebitNote) continue;
+
       if (vle.type === 'cash_sent' || (vle.type as string) === 'debit') {
+        // Exclude if this is a sale billed to a vendor (sourceType === 'sale' or entryCode starts with INV-)
+        if (vle.entryCode && vle.entryCode.startsWith('INV-')) continue;
+        if (vle.description && vle.description.startsWith('Sale / Invoice')) continue;
+
         const amt = Number(vle.amount ?? vle.debit) || 0;
         if (amt > 0) {
-          const isCash = !vle.paymentMethod || vle.paymentMethod === 'Cash';
+          const payMethod = vle.paymentMethod || 'Cash';
           list.push({
             id: vle.id,
             date: vle.date || vle.createdAt || new Date().toISOString(),
@@ -591,128 +788,170 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
             description: vle.description || `Payment sent to supplier (${vle.entryCode || 'Cash Sent'})`,
             entityName: vle.vendorName || 'Supplier',
             referenceId: vle.billNumber || vle.referenceId || vle.id,
-            paymentMethod: vle.paymentMethod || 'Cash',
+            paymentMethod: payMethod,
             amount: amt,
-            isPhysicalCash: isCash,
+            isPhysicalCash: isPhysicalPaymentMethod(payMethod),
           });
         }
-      } else if (vle.type === 'cash_received' || (vle.type as string) === 'credit') {
-        const amt = Number(vle.amount ?? vle.credit) || 0;
-        if (amt > 0 && vle.entryCode && vle.entryCode.toLowerCase().includes('cash')) {
-          const isCash = !vle.paymentMethod || vle.paymentMethod === 'Cash';
-          list.push({
-            id: vle.id,
-            date: vle.date || vle.createdAt || new Date().toISOString(),
-            type: 'inflow',
-            category: 'Vendor Cash Refund',
-            description: vle.description || `Cash refund received from supplier (${vle.entryCode})`,
-            entityName: vle.vendorName || 'Supplier',
-            referenceId: vle.billNumber || vle.referenceId || vle.id,
-            paymentMethod: vle.paymentMethod || 'Cash',
-            amount: amt,
-            isPhysicalCash: isCash,
-          });
+      } else if (vle.type === 'cash_received') {
+        // Prevent duplicate inflow if already tracked under vendorReturns
+        const isLinkedToVendorReturn = vendorReturns.some(vr => 
+          vr.id === vle.referenceId || vr.returnNumber === vle.billNumber || vle.id.includes(vr.id)
+        );
+
+        if (!isLinkedToVendorReturn) {
+          const amt = Number(vle.amount ?? vle.credit) || 0;
+          if (amt > 0) {
+            const payMethod = vle.paymentMethod || 'Cash';
+            list.push({
+              id: vle.id,
+              date: vle.date || vle.createdAt || new Date().toISOString(),
+              type: 'inflow',
+              category: 'Vendor Cash Refund',
+              description: vle.description || `Cash refund received from supplier (${vle.entryCode || 'Cash Recv'})`,
+              entityName: vle.vendorName || 'Supplier',
+              referenceId: vle.billNumber || vle.referenceId || vle.id,
+              paymentMethod: payMethod,
+              amount: amt,
+              isPhysicalCash: isPhysicalPaymentMethod(payMethod),
+            });
+          }
         }
       }
     }
 
-    return list.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-  }, [sales, customerLedger, customerReturns, expenses, purchases, vendorLedger]);
+    return list.sort((a, b) => parseToCalendarTimestamp(a.date) - parseToCalendarTimestamp(b.date));
+  }, [sales, customerLedger, customerReturns, vendorReturns, expenses, purchases, vendorLedger]);
 
-  // Period Cash Flow & Drawer Liquidity Metrics
+  // Period Cash Flow & Cash in Hand Liquidity Metrics (Physical Drawer + Bank/Online Accounts)
   const cashMetrics = useMemo(() => {
-    const isTarget = (dateStr?: string) => {
-      if (!dateStr) return false;
-      try {
-        const d = new Date(dateStr);
-        return d >= dateBoundaries.start && d <= dateBoundaries.end;
-      } catch {
-        return false;
-      }
-    };
-
-    const priorTxs = allCashTransactions.filter(t => new Date(t.date) < dateBoundaries.start);
+    const priorTxs = allCashTransactions.filter(t => parseToCalendarTimestamp(t.date) < dateBoundaries.start.getTime());
+    
+    // Unified Opening Cash in Hand (Physical cash notes + Bank & Online accounts)
+    const openingCashInHand = priorTxs.reduce(
+      (acc, t) => t.type === 'inflow' ? acc + t.amount : acc - t.amount,
+      0
+    );
     const openingPhysicalCash = priorTxs.reduce(
       (acc, t) => t.isPhysicalCash ? (t.type === 'inflow' ? acc + t.amount : acc - t.amount) : acc,
       0
     );
+    const openingBankCash = openingCashInHand - openingPhysicalCash;
 
-    const periodTxs = allCashTransactions.filter(t => isTarget(t.date));
+    const periodTxs = allCashTransactions.filter(t => isDateInRange(t.date, dateBoundaries.start, dateBoundaries.end));
 
     // Inflow Breakdown
     let posCashInflows = 0;
     let customerRecoveryInflows = 0;
     let vendorRefundInflows = 0;
     let restockFeeInflows = 0;
-    let totalPeriodCashInflows = 0;
-    let totalPeriodBankInflows = 0;
+    let otherCashInflows = 0;
+
+    let totalPeriodCashInflows = 0;      // Physical drawer cash
+    let totalPeriodBankInflows = 0;      // Non-cash / bank receipts
+    let totalPeriodOperatingInflows = 0; // Total liquid inflows across all channels (Cash + Bank)
 
     // Outflow Breakdown
     let expenseCashOutflows = 0;
+    let expenseBankOutflows = 0;
     let supplierCashOutflows = 0;
+    let supplierBankOutflows = 0;
     let customerReturnRefundOutflows = 0;
-    let totalPeriodCashOutflows = 0;
-    let totalPeriodBankOutflows = 0;
+    let otherCashOutflows = 0;
+
+    let totalPeriodCashOutflows = 0;      // Physical drawer disbursements
+    let totalPeriodBankOutflows = 0;      // Non-cash / bank disbursements
+    let totalPeriodOperatingOutflows = 0; // Total liquid disbursements across all channels (Cash + Bank)
 
     for (const t of periodTxs) {
       if (t.type === 'inflow') {
+        totalPeriodOperatingInflows += t.amount;
         if (t.isPhysicalCash) {
           totalPeriodCashInflows += t.amount;
           if (t.category === 'Counter POS Sale') posCashInflows += t.amount;
           else if (t.category === 'Customer Debt Collection') customerRecoveryInflows += t.amount;
           else if (t.category === 'Vendor Cash Refund') vendorRefundInflows += t.amount;
           else if (t.category === 'Return Restock Fee') restockFeeInflows += t.amount;
-          else posCashInflows += t.amount;
+          else otherCashInflows += t.amount;
         } else {
           totalPeriodBankInflows += t.amount;
         }
       } else {
+        totalPeriodOperatingOutflows += t.amount;
         if (t.isPhysicalCash) {
           totalPeriodCashOutflows += t.amount;
           if (t.category === 'Customer Return Refund' || t.category === 'Customer Cash Refund') {
             customerReturnRefundOutflows += t.amount;
           } else if (t.category === 'Purchase Bill Payment' || t.category === 'Supplier Payment') {
             supplierCashOutflows += t.amount;
-          } else {
+          } else if (t.category === 'Operating Expense') {
             expenseCashOutflows += t.amount;
+          } else {
+            otherCashOutflows += t.amount;
           }
         } else {
           totalPeriodBankOutflows += t.amount;
+          if (t.category === 'Purchase Bill Payment' || t.category === 'Supplier Payment') {
+            supplierBankOutflows += t.amount;
+          } else if (t.category === 'Operating Expense') {
+            expenseBankOutflows += t.amount;
+          }
         }
       }
     }
 
-    const netPeriodCashFlow = totalPeriodCashInflows - totalPeriodCashOutflows;
-    const closingPhysicalCash = openingPhysicalCash + netPeriodCashFlow;
+    const netPeriodCashFlow = totalPeriodOperatingInflows - totalPeriodOperatingOutflows; // Net total liquid flow
+    const netPhysicalDrawerFlow = totalPeriodCashInflows - totalPeriodCashOutflows; // Net physical drawer change
+    const closingCashInHand = openingCashInHand + netPeriodCashFlow; // Unified closing cash in hand
+    const closingPhysicalCash = openingPhysicalCash + netPhysicalDrawerFlow;
+    
+    // All-time cumulative Cash in Hand (Physical drawer notes + Bank & Online accounts)
+    const allTimeCashInHand = allCashTransactions.reduce(
+      (acc, t) => t.type === 'inflow' ? acc + t.amount : acc - t.amount,
+      0
+    );
     const allTimeDrawerCash = allCashTransactions.reduce(
       (acc, t) => t.isPhysicalCash ? (t.type === 'inflow' ? acc + t.amount : acc - t.amount) : acc,
       0
     );
+    const allTimeBankCash = allTimeCashInHand - allTimeDrawerCash;
 
     const netRev = statement.netSales || 1;
-    const cashRealizationPercent = Math.min(100, Math.max(0, (totalPeriodCashInflows / netRev) * 100));
+    const cashRealizationPercent = Math.min(100, Math.max(0, (totalPeriodOperatingInflows / netRev) * 100));
 
     // Profit in hand vs receivables
-    const realizedRatio = Math.min(1, Math.max(0, totalPeriodCashInflows / netRev));
+    const realizedRatio = Math.min(1, Math.max(0, totalPeriodOperatingInflows / netRev));
     const profitInHand = statement.netIncome * realizedRatio;
     const profitInReceivables = statement.netIncome - profitInHand;
 
     return {
-      openingPhysicalCash,
+      openingCashInHand,           // Unified opening cash in hand (Physical + Bank)
+      openingPhysicalCash,         // Physical drawer opening notes
+      openingBankCash,             // Bank & online opening balance
       posCashInflows,
       customerRecoveryInflows,
       vendorRefundInflows,
       restockFeeInflows,
-      totalPeriodCashInflows,
-      totalPeriodBankInflows,
+      otherCashInflows,
+      totalPeriodCashInflows,      // Physical drawer cash
+      totalPeriodBankInflows,      // Digital / bank receipts
+      totalPeriodOperatingInflows, // Total liquid operating inflows (Cash + Bank)
       expenseCashOutflows,
+      expenseBankOutflows,
       supplierCashOutflows,
+      supplierBankOutflows,
       customerReturnRefundOutflows,
-      totalPeriodCashOutflows,
-      totalPeriodBankOutflows,
-      netPeriodCashFlow,
-      closingPhysicalCash,
-      allTimeDrawerCash,
+      otherCashOutflows,
+      totalPeriodCashOutflows,     // Physical drawer disbursements
+      totalPeriodBankOutflows,     // Digital / bank disbursements
+      totalPeriodOperatingOutflows,// Total liquid operating disbursements (Cash + Bank)
+      netPeriodCashFlow,           // Net total liquid operating cash flow
+      netPhysicalDrawerFlow,       // Net physical drawer cash change
+      closingCashInHand,           // Unified closing cash in hand (Opening + Inflows - Outflows)
+      closingPhysicalCash,         // Opening drawer + net physical drawer flow
+      allTimeCashInHand,           // Unified all-time cash in hand across physical & bank accounts
+      allTimeDrawerCash,           // Cumulative physical cash in drawer
+      allTimeBankCash,             // Cumulative bank/online cash
       cashRealizationPercent,
       profitInHand,
       profitInReceivables,
@@ -827,19 +1066,22 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
       ['NET PROFIT / NET INCOME (BOTTOM LINE)', statement.netIncome, `Net Margin: ${statement.netProfitMargin.toFixed(2)}%`],
       [''],
       ['V. CASH IN HAND & REALIZED LIQUIDITY RECONCILIATION', '', ''],
-      ['  Opening Cash in Hand (Period Start)', cashMetrics.openingPhysicalCash, 'Beginning Drawer Cash'],
+      ['  Opening Cash in Hand (Period Start)', cashMetrics.openingCashInHand, 'Beginning Liquid Cash (Physical + Accounts)'],
       ['  Add: Counter POS Cash Sales', cashMetrics.posCashInflows, 'Cash Collected at Counter Checkout'],
       ['  Add: Customer Recoveries & Collections', cashMetrics.customerRecoveryInflows, 'Customer Ledger Debt Payments'],
       ['  Add: Supplier Cash Refunds Received', cashMetrics.vendorRefundInflows, 'Vendor Cash Returns'],
       ['  Add: Return Restock Fees Collected', cashMetrics.restockFeeInflows, 'Cash Handling Fees'],
-      ['TOTAL CASH INFLOWS', cashMetrics.totalPeriodCashInflows, 'Total Liquid Cash Inflow'],
+      ['  Add: Non-Cash Receipts (Bank / Raast)', cashMetrics.totalPeriodBankInflows, 'Direct Bank/Online Receipts'],
+      ['TOTAL CASH & OPERATING INFLOWS', cashMetrics.totalPeriodOperatingInflows, 'Total Liquid Operating Inflows'],
       ['  Less: Operating Expenses Paid in Cash', -cashMetrics.expenseCashOutflows, 'Cash Shop Overheads'],
+      ['  Less: Operating Expenses Paid via Bank', -cashMetrics.expenseBankOutflows, 'Bank/Online Shop Overheads'],
       ['  Less: Cash Paid to Suppliers (Purchases)', -cashMetrics.supplierCashOutflows, 'Cash Stock Purchases & Sent'],
-      ['  Less: Cash Refunds Paid on Returns', -cashMetrics.customerReturnRefundOutflows, 'Cash Returned to Customers'],
-      ['TOTAL CASH OUTFLOWS', -cashMetrics.totalPeriodCashOutflows, 'Total Liquid Cash Outflow'],
-      ['NET OPERATING CASH FLOW (PERIOD)', cashMetrics.netPeriodCashFlow, 'Net Cash Generated / (Drawn)'],
-      ['CLOSING PHYSICAL CASH IN HAND (PERIOD END)', cashMetrics.closingPhysicalCash, 'Ending Cash Drawer Balance'],
-      ['CUMULATIVE CASH IN HAND (CURRENT DRAWER BALANCE)', cashMetrics.allTimeDrawerCash, 'Live Till / Cash Register Position'],
+      ['  Less: Bank Paid to Suppliers (Purchases)', -cashMetrics.supplierBankOutflows, 'Bank Stock Purchases & Sent'],
+      ['  Less: Refunds Paid on Returns', -cashMetrics.customerReturnRefundOutflows, 'Cash Returned to Customers'],
+      ['TOTAL CASH & OPERATING OUTFLOWS', -cashMetrics.totalPeriodOperatingOutflows, 'Total Liquid Operating Disbursements'],
+      ['NET OPERATING CASH FLOW (PERIOD)', cashMetrics.netPeriodCashFlow, 'Net Liquid Operating Cash Flow'],
+      ['CLOSING CASH IN HAND (PERIOD END)', cashMetrics.closingCashInHand, 'Ending Total Liquid Cash Balance'],
+      ['CUMULATIVE CASH IN HAND (TOTAL LIQUID)', cashMetrics.allTimeCashInHand, 'Live Cash in Hand (Physical + Bank Accounts)'],
       [''],
       ['VI. LIQUIDITY QUALITY & RATIOS', '', ''],
       ['  Cash Realization Rate', `${cashMetrics.cashRealizationPercent.toFixed(1)}%`, 'Percent of Sales Realized in Cash'],
@@ -855,38 +1097,30 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
 
   // Export Detailed Cash Journal to Excel
   const handleExportCashJournalExcel = () => {
-    const isTarget = (dateStr?: string) => {
-      if (!dateStr) return false;
-      try {
-        const d = new Date(dateStr);
-        return d >= dateBoundaries.start && d <= dateBoundaries.end;
-      } catch {
-        return false;
-      }
-    };
-
     const targetTxs = (cashViewScope === 'period' 
-      ? allCashTransactions.filter(t => isTarget(t.date))
+      ? allCashTransactions.filter(t => isDateInRange(t.date, dateBoundaries.start, dateBoundaries.end))
       : allCashTransactions
     );
 
-    let running = cashViewScope === 'period' ? cashMetrics.openingPhysicalCash : 0;
+    let runningBalance = cashViewScope === 'period' ? cashMetrics.openingCashInHand : 0;
     const rows = targetTxs.map((t, idx) => {
-      const delta = t.isPhysicalCash ? (t.type === 'inflow' ? t.amount : -t.amount) : 0;
-      running += delta;
+      const delta = t.type === 'inflow' ? t.amount : -t.amount;
+      runningBalance += delta;
+      const { dateStr, timeStr } = formatTransactionDateTime(t.date);
       return {
         '#': idx + 1,
-        'Date & Time': new Date(t.date).toLocaleString('en-PK'),
+        'Date': dateStr,
+        'Time': timeStr,
         'Direction': t.type === 'inflow' ? 'Cash Inflow (+)' : 'Cash Outflow (-)',
         'Category / Source': t.category,
         'Description': t.description,
         'Party / Entity': t.entityName || '',
         'Reference ID': t.referenceId || '',
-        'Payment Method': t.paymentMethod,
-        'Is Physical Cash': t.isPhysicalCash ? 'Yes (Drawer)' : 'No (Bank/Online)',
+        'Payment Channel': t.paymentMethod,
+        'Channel Type': t.isPhysicalCash ? 'Physical Cash (Handover)' : 'Bank / Online Account (Direct)',
         'Inflow Amount (PKR)': t.type === 'inflow' ? t.amount : '',
         'Outflow Amount (PKR)': t.type === 'outflow' ? t.amount : '',
-        'Running Drawer Balance (PKR)': running,
+        'Cash in Hand Balance (PKR)': runningBalance,
       };
     });
 
@@ -898,31 +1132,30 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
 
   // Computations for Cash Flow Journal Audit Modal
   const modalCashJournalData = useMemo(() => {
-    const isTarget = (dateStr?: string) => {
-      if (!dateStr) return false;
-      try {
-        const d = new Date(dateStr);
-        return d >= dateBoundaries.start && d <= dateBoundaries.end;
-      } catch {
-        return false;
-      }
-    };
-
     const targetTxs = cashViewScope === 'period'
-      ? allCashTransactions.filter(t => isTarget(t.date))
+      ? allCashTransactions.filter(t => isDateInRange(t.date, dateBoundaries.start, dateBoundaries.end))
       : allCashTransactions;
 
-    const openingBalance = cashViewScope === 'period' ? cashMetrics.openingPhysicalCash : 0;
+    // Baseline opening balance for the active view scope
+    const openingBalance = cashViewScope === 'period' 
+      ? (cashJournalFilter === 'cash_only' 
+          ? cashMetrics.openingPhysicalCash 
+          : (cashJournalFilter === 'bank_only' 
+              ? cashMetrics.openingBankCash 
+              : cashMetrics.openingCashInHand))
+      : 0;
+
     let running = openingBalance;
 
     const withRunning = targetTxs.map((t) => {
-      if (t.isPhysicalCash) {
-        if (t.type === 'inflow') {
-          running += t.amount;
-        } else {
-          running -= t.amount;
-        }
+      let delta = t.type === 'inflow' ? t.amount : -t.amount;
+      if (cashJournalFilter === 'cash_only' && !t.isPhysicalCash) {
+        delta = 0;
+      } else if (cashJournalFilter === 'bank_only' && t.isPhysicalCash) {
+        delta = 0;
       }
+      running += delta;
+
       return {
         ...t,
         runningBalance: running,
@@ -953,12 +1186,27 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
       .filter(t => t.type === 'inflow' && t.isPhysicalCash)
       .reduce((s, t) => s + t.amount, 0);
 
+    const totalBankInflows = targetTxs
+      .filter(t => t.type === 'inflow' && !t.isPhysicalCash)
+      .reduce((s, t) => s + t.amount, 0);
+
     const totalCashOutflows = targetTxs
       .filter(t => t.type === 'outflow' && t.isPhysicalCash)
       .reduce((s, t) => s + t.amount, 0);
 
-    const netCashFlow = totalCashInflows - totalCashOutflows;
-    const closingDrawer = openingBalance + netCashFlow;
+    const totalBankOutflows = targetTxs
+      .filter(t => t.type === 'outflow' && !t.isPhysicalCash)
+      .reduce((s, t) => s + t.amount, 0);
+
+    const totalInflows = totalCashInflows + totalBankInflows;
+    const totalOutflows = totalCashOutflows + totalBankOutflows;
+    const netCashFlow = totalInflows - totalOutflows;
+    const netDrawerFlow = totalCashInflows - totalCashOutflows;
+    const closingBalance = openingBalance + (
+      cashJournalFilter === 'cash_only' ? netDrawerFlow :
+      cashJournalFilter === 'bank_only' ? (totalBankInflows - totalBankOutflows) :
+      netCashFlow
+    );
 
     return {
       transactions: filtered,
@@ -966,11 +1214,16 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
       filteredCount: filtered.length,
       openingBalance,
       totalCashInflows,
+      totalBankInflows,
+      totalInflows,
       totalCashOutflows,
+      totalBankOutflows,
+      totalOutflows,
       netCashFlow,
-      closingDrawer,
+      netDrawerFlow,
+      closingBalance,
     };
-  }, [allCashTransactions, cashViewScope, cashJournalFilter, cashJournalSearch, dateBoundaries, cashMetrics.openingPhysicalCash]);
+  }, [allCashTransactions, cashViewScope, cashJournalFilter, cashJournalSearch, dateBoundaries, cashMetrics.openingCashInHand, cashMetrics.openingPhysicalCash, cashMetrics.openingBankCash]);
 
   // Direct Print Window
   const handlePrint = () => {
@@ -1198,11 +1451,11 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
           </span>
         </div>
 
-        {/* 6. Cash in Hand (Net Flow & Drawer) */}
+        {/* 6. Cash in Hand (Net Flow & Total Liquid) */}
         <div 
           onClick={() => setShowCashJournalModal(true)}
           className="bg-emerald-950/20 hover:bg-emerald-950/30 p-3.5 sm:p-4 rounded-2xl border-2 border-emerald-500/50 hover:border-emerald-500 transition-all cursor-pointer shadow-sm group"
-          title="Click to inspect complete Cash Inflow & Outflow Journal (Cash Book)"
+          title="Click to inspect complete Cash in Hand Journal (Cash Book)"
         >
           <div className="flex items-center justify-between">
             <span className="text-[10px] font-black text-emerald-800 uppercase tracking-wider block truncate flex items-center gap-1">
@@ -1218,7 +1471,7 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
             {formatPKRShort(cashMetrics.netPeriodCashFlow)}
           </span>
           <span className="text-[10px] text-slate-600 block font-bold mt-0.5 truncate">
-            Till: <strong className="text-slate-900 font-mono">{formatPKRShort(cashMetrics.allTimeDrawerCash)}</strong>
+            Total Liquid: <strong className="text-slate-900 font-mono">{formatPKRShort(cashMetrics.allTimeCashInHand)}</strong>
           </span>
         </div>
 
@@ -1587,35 +1840,42 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                 </tr>
                 <tr className="hover:bg-slate-50 text-xs">
                   <td className="py-2 px-3 pl-6">
-                    <span className="font-semibold text-slate-800">Opening Physical Cash in Hand (Period Start)</span>
-                    <span className="text-[11px] text-slate-400 block">Drawer / register balance at beginning of period</span>
+                    <span className="font-semibold text-slate-800">Opening Cash in Hand (Period Start)</span>
+                    <span className="text-[11px] text-slate-400 block">Total liquid cash (physical cash + bank accounts) at beginning of period</span>
                   </td>
                   <td className="py-2 px-3 text-right font-mono text-slate-600"></td>
-                  <td className="py-2 px-3 text-right font-mono font-bold text-slate-900">{formatPKR(cashMetrics.openingPhysicalCash)}</td>
+                  <td className="py-2 px-3 text-right font-mono font-bold text-slate-900">{formatPKR(cashMetrics.openingCashInHand)}</td>
                   {compareWithPrevious && <td colSpan={2} className="py-2 px-3"></td>}
                 </tr>
                 <tr className="hover:bg-slate-50 text-xs">
                   <td className="py-2 px-3 pl-6">
-                    <span className="font-semibold text-emerald-700">Add: Total Operating Cash Inflows</span>
-                    <span className="text-[11px] text-slate-400 block">POS counter sales, customer recoveries & refunds</span>
+                    <span className="font-semibold text-emerald-700">Add: Total Cash & Bank Inflows</span>
+                    <span className="text-[11px] text-slate-400 block">
+                      POS counter sales ({formatPKRShort(cashMetrics.posCashInflows)}), customer recoveries ({formatPKRShort(cashMetrics.customerRecoveryInflows)}) & refunds
+                      {cashMetrics.totalPeriodBankInflows > 0 && ` • Bank/Raast: ${formatPKRShort(cashMetrics.totalPeriodBankInflows)}`}
+                    </span>
                   </td>
-                  <td className="py-2 px-3 text-right font-mono text-emerald-600 font-bold">{formatPKR(cashMetrics.totalPeriodCashInflows)}</td>
+                  <td className="py-2 px-3 text-right font-mono text-emerald-600 font-bold">+{formatPKR(cashMetrics.totalPeriodOperatingInflows)}</td>
                   <td className="py-2 px-3 text-right font-mono"></td>
                   {compareWithPrevious && <td colSpan={2} className="py-2 px-3"></td>}
                 </tr>
                 <tr className="hover:bg-slate-50 text-xs">
                   <td className="py-2 px-3 pl-6">
-                    <span className="font-semibold text-rose-700">Less: Total Operating Cash Outflows</span>
-                    <span className="text-[11px] text-slate-400 block">Cash expenses, supplier stock payments & customer refunds</span>
+                    <span className="font-semibold text-rose-700">Less: Total Cash & Bank Outflows</span>
+                    <span className="text-[11px] text-slate-400 block">
+                      Operating expenses ({formatPKRShort(cashMetrics.expenseCashOutflows + cashMetrics.expenseBankOutflows)}), supplier payments ({formatPKRShort(cashMetrics.supplierCashOutflows + cashMetrics.supplierBankOutflows)}) & refunds ({formatPKRShort(cashMetrics.customerReturnRefundOutflows)})
+                    </span>
                   </td>
-                  <td className="py-2 px-3 text-right font-mono text-rose-600 font-bold">-{formatPKR(cashMetrics.totalPeriodCashOutflows)}</td>
+                  <td className="py-2 px-3 text-right font-mono text-rose-600 font-bold">-{formatPKR(cashMetrics.totalPeriodOperatingOutflows)}</td>
                   <td className="py-2 px-3 text-right font-mono"></td>
                   {compareWithPrevious && <td colSpan={2} className="py-2 px-3"></td>}
                 </tr>
                 <tr className="bg-emerald-50/60 font-bold text-xs border-t border-slate-200">
                   <td className="py-2.5 px-3 pl-6">
                     <span className="text-emerald-950 font-black">Net Cash Flow Generated in Period</span>
-                    <span className="text-[11px] text-emerald-700 block">Net liquid funds added / (drawn) across drawer</span>
+                    <span className="text-[11px] text-emerald-700 block">
+                      Net liquid funds added / (drawn) across all physical and bank accounts
+                    </span>
                   </td>
                   <td className="py-2.5 px-3 text-right font-mono"></td>
                   <td className={`py-2.5 px-3 text-right font-mono font-black ${cashMetrics.netPeriodCashFlow >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
@@ -1625,12 +1885,12 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                 </tr>
                 <tr className="bg-slate-800 text-white font-black text-xs sm:text-sm">
                   <td className="py-3 px-3 pl-6">
-                    <span className="text-white font-black">Closing Physical Cash in Hand (Period End)</span>
-                    <span className="text-[11px] text-slate-300 block">Physical cash register position at period close</span>
+                    <span className="text-white font-black">Closing Cash in Hand (Period End)</span>
+                    <span className="text-[11px] text-slate-300 block">Total actual liquid cash available (Opening + Inflows - Outflows)</span>
                   </td>
                   <td className="py-3 px-3 text-right font-mono"></td>
                   <td className="py-3 px-3 text-right font-mono font-black text-emerald-400 text-sm sm:text-base">
-                    {formatPKR(cashMetrics.closingPhysicalCash)}
+                    {formatPKR(cashMetrics.closingCashInHand)}
                   </td>
                   {compareWithPrevious && <td colSpan={2} className="py-2 px-3"></td>}
                 </tr>
@@ -1652,11 +1912,11 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                   <h3 className="text-base sm:text-lg font-black tracking-tight text-white flex items-center gap-2">
                     <span>Cash in Hand & Direct Cash Flow Intelligence</span>
                     <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-black border border-emerald-500/30">
-                      Live Till Audit
+                      Live Cash Position
                     </span>
                   </h3>
                   <p className="text-xs text-slate-400">
-                    Real-time drawer reconciliation, counter cash, customer debt recoveries, and supplier cash settlements
+                    Real-time cash in hand reconciliation across physical counter cash, customer debt recoveries, and all bank & online accounts
                   </p>
                 </div>
               </div>
@@ -1676,22 +1936,22 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
             {/* 4 Core Liquidity KPI Cards */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               
-              {/* Card 1: Physical Drawer Balance (All-Time Live) */}
+              {/* Card 1: Total Liquid Cash in Hand (All-Time Live) */}
               <div className="bg-slate-950/70 p-4 rounded-2xl border-2 border-emerald-500/40 space-y-1">
                 <div className="flex items-center justify-between text-slate-400 text-xs">
                   <span className="font-bold flex items-center gap-1.5">
-                    <Banknote className="w-4 h-4 text-emerald-400" />
-                    Physical Cash in Hand
+                    <Wallet className="w-4 h-4 text-emerald-400" />
+                    Cash in Hand (Total Liquid)
                   </span>
                   <span className="text-[10px] font-black uppercase text-emerald-400 bg-emerald-950/80 px-1.5 py-0.5 rounded border border-emerald-800">
-                    Live Till
+                    Live Actual
                   </span>
                 </div>
                 <div className="text-2xl font-mono font-black text-emerald-400">
-                  {formatPKR(cashMetrics.allTimeDrawerCash)}
+                  {formatPKR(cashMetrics.allTimeCashInHand)}
                 </div>
                 <p className="text-[11px] text-slate-400">
-                  Actual physical cash balance in the register drawer across all settled cash entries.
+                  Physical Notes: <strong className="text-slate-200">{formatPKRShort(cashMetrics.allTimeDrawerCash)}</strong> • Bank & Accounts: <strong className="text-slate-200">{formatPKRShort(cashMetrics.allTimeBankCash)}</strong>
                 </p>
               </div>
 
@@ -1716,7 +1976,7 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                   {formatPKR(cashMetrics.netPeriodCashFlow)}
                 </div>
                 <p className="text-[11px] text-slate-400">
-                  Net liquid funds added to drawer this period (vs Book Profit: {formatPKRShort(statement.netIncome)}).
+                  Net liquid funds added across all accounts this period (vs Book Profit: {formatPKRShort(statement.netIncome)}).
                 </p>
               </div>
 
@@ -1732,10 +1992,10 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                   </span>
                 </div>
                 <div className="text-2xl font-mono font-black text-white">
-                  {formatPKR(cashMetrics.totalPeriodCashInflows)}
+                  {formatPKR(cashMetrics.totalPeriodOperatingInflows)}
                 </div>
                 <p className="text-[11px] text-slate-400 truncate">
-                  POS Sales: {formatPKRShort(cashMetrics.posCashInflows)} • Recoveries: {formatPKRShort(cashMetrics.customerRecoveryInflows)}
+                  POS: {formatPKRShort(cashMetrics.posCashInflows)} • Recoveries: {formatPKRShort(cashMetrics.customerRecoveryInflows)} • Bank: {formatPKRShort(cashMetrics.totalPeriodBankInflows)}
                 </p>
               </div>
 
@@ -1751,10 +2011,10 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                   </span>
                 </div>
                 <div className="text-2xl font-mono font-black text-white">
-                  {formatPKR(cashMetrics.totalPeriodCashOutflows)}
+                  {formatPKR(cashMetrics.totalPeriodOperatingOutflows)}
                 </div>
                 <p className="text-[11px] text-slate-400 truncate">
-                  Expenses: {formatPKRShort(cashMetrics.expenseCashOutflows)} • Suppliers: {formatPKRShort(cashMetrics.supplierCashOutflows)}
+                  Expenses: {formatPKRShort(cashMetrics.expenseCashOutflows + cashMetrics.expenseBankOutflows)} • Suppliers: {formatPKRShort(cashMetrics.supplierCashOutflows + cashMetrics.supplierBankOutflows)}
                 </p>
               </div>
 
@@ -1771,7 +2031,7 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                     1. Liquid Cash Inflows (Collections & Receipts)
                   </h4>
                   <span className="text-xs font-mono font-bold text-emerald-400">
-                    +{formatPKR(cashMetrics.totalPeriodCashInflows)}
+                    +{formatPKR(cashMetrics.totalPeriodOperatingInflows)}
                   </span>
                 </div>
 
@@ -1815,10 +2075,10 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                   {cashMetrics.totalPeriodBankInflows > 0 && (
                     <div className="flex justify-between items-center p-2.5 rounded-xl bg-blue-950/20 border border-blue-900/40 text-blue-300">
                       <div>
-                        <span className="font-semibold block">Non-Cash Receipts (Bank / Raast / Cheque)</span>
-                        <span className="text-[10px] text-blue-400">Settled directly via bank without touching drawer</span>
+                        <span className="font-semibold block">Bank & Online Receipts (Raast / Transfer)</span>
+                        <span className="text-[10px] text-blue-400">Direct digital collections into bank accounts</span>
                       </div>
-                      <span className="font-mono font-bold">{formatPKR(cashMetrics.totalPeriodBankInflows)}</span>
+                      <span className="font-mono font-bold">+{formatPKR(cashMetrics.totalPeriodBankInflows)}</span>
                     </div>
                   )}
                 </div>
@@ -1832,44 +2092,34 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                     2. Liquid Cash Outflows (Disbursements)
                   </h4>
                   <span className="text-xs font-mono font-bold text-rose-400">
-                    -{formatPKR(cashMetrics.totalPeriodCashOutflows)}
+                    -{formatPKR(cashMetrics.totalPeriodOperatingOutflows)}
                   </span>
                 </div>
 
                 <div className="space-y-2 text-xs">
                   <div className="flex justify-between items-center p-2.5 rounded-xl bg-slate-900/70 border border-slate-800">
                     <div>
-                      <span className="font-semibold text-slate-200 block">Operating Overheads Paid in Cash</span>
-                      <span className="text-[10px] text-slate-400">Shop rent, electricity, wages, tea, mess & delivery</span>
+                      <span className="font-semibold text-slate-200 block">Operating Overheads Paid</span>
+                      <span className="text-[10px] text-slate-400">Shop rent, electricity, wages, tea & cargo (Cash: {formatPKRShort(cashMetrics.expenseCashOutflows)}{cashMetrics.expenseBankOutflows > 0 ? ` • Bank: ${formatPKRShort(cashMetrics.expenseBankOutflows)}` : ''})</span>
                     </div>
-                    <span className="font-mono font-bold text-rose-400">-{formatPKR(cashMetrics.expenseCashOutflows)}</span>
+                    <span className="font-mono font-bold text-rose-400">-{formatPKR(cashMetrics.expenseCashOutflows + cashMetrics.expenseBankOutflows)}</span>
                   </div>
 
                   <div className="flex justify-between items-center p-2.5 rounded-xl bg-slate-900/70 border border-slate-800">
                     <div>
-                      <span className="font-semibold text-slate-200 block">Cash Paid to Suppliers & Cargo</span>
-                      <span className="text-[10px] text-slate-400">Cash payments made for purchases and vendor dues</span>
+                      <span className="font-semibold text-slate-200 block">Paid to Suppliers & Vendors</span>
+                      <span className="text-[10px] text-slate-400">Purchases & payable dues settled (Cash: {formatPKRShort(cashMetrics.supplierCashOutflows)}{cashMetrics.supplierBankOutflows > 0 ? ` • Bank/Online: ${formatPKRShort(cashMetrics.supplierBankOutflows)}` : ''})</span>
                     </div>
-                    <span className="font-mono font-bold text-rose-400">-{formatPKR(cashMetrics.supplierCashOutflows)}</span>
+                    <span className="font-mono font-bold text-rose-400">-{formatPKR(cashMetrics.supplierCashOutflows + cashMetrics.supplierBankOutflows)}</span>
                   </div>
 
                   {cashMetrics.customerReturnRefundOutflows > 0 && (
                     <div className="flex justify-between items-center p-2.5 rounded-xl bg-slate-900/70 border border-slate-800">
                       <div>
-                        <span className="font-semibold text-slate-200 block">Cash Refunds Paid to Customers</span>
-                        <span className="text-[10px] text-slate-400">Cash handed back on accepted sales returns</span>
+                        <span className="font-semibold text-slate-200 block">Refunds Paid to Customers</span>
+                        <span className="text-[10px] text-slate-400">Cash returned on accepted product returns</span>
                       </div>
                       <span className="font-mono font-bold text-rose-400">-{formatPKR(cashMetrics.customerReturnRefundOutflows)}</span>
-                    </div>
-                  )}
-
-                  {cashMetrics.totalPeriodBankOutflows > 0 && (
-                    <div className="flex justify-between items-center p-2.5 rounded-xl bg-blue-950/20 border border-blue-900/40 text-blue-300">
-                      <div>
-                        <span className="font-semibold block">Non-Cash Disbursements (Bank / Raast)</span>
-                        <span className="text-[10px] text-blue-400">Expenses/payments sent via bank account</span>
-                      </div>
-                      <span className="font-mono font-bold">{formatPKR(cashMetrics.totalPeriodBankOutflows)}</span>
                     </div>
                   )}
                 </div>
@@ -2314,14 +2564,14 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                       Cash in Hand & Direct Cash Book Journal
                     </h3>
                     <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase">
-                      Live Till Audit
+                      Live Cash Audit
                     </span>
                   </div>
                   <p className="text-xs text-slate-500 font-medium mt-0.5">
                     {cashViewScope === 'period' ? (
                       <>Reporting Period: <strong className="text-slate-800">{dateBoundaries.label}</strong> ({dateBoundaries.startStr} to {dateBoundaries.endStr})</>
                     ) : (
-                      <>All-Time Cumulative Cash Transactions (Live Cash Drawer / Register Position)</>
+                      <>All-Time Cumulative Cash Movements (Physical Cash in Hand + Bank & Online Accounts)</>
                     )}
                   </p>
                 </div>
@@ -2350,7 +2600,7 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    All-Time Live Drawer
+                    All-Time Cash in Hand
                   </button>
                 </div>
 
@@ -2370,44 +2620,44 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
               
               <div className="bg-white p-3 rounded-2xl border border-slate-200 shadow-xs">
                 <span className="text-[10px] font-black text-slate-400 uppercase tracking-wider block">
-                  {cashViewScope === 'period' ? 'Opening Cash (Drawer)' : 'Starting Till Balance'}
+                  {cashViewScope === 'period' ? 'Opening Cash in Hand' : 'Starting Cash in Hand'}
                 </span>
                 <span className="text-base sm:text-lg font-mono font-black text-slate-800 block mt-0.5">
                   {formatPKR(modalCashJournalData.openingBalance)}
                 </span>
                 <span className="text-[10px] text-slate-400 block font-medium">
-                  {cashViewScope === 'period' ? 'Carried forward' : 'Baseline'}
+                  {cashViewScope === 'period' ? 'Physical + Bank Accounts' : 'Baseline'}
                 </span>
               </div>
 
               <div className="bg-white p-3 rounded-2xl border border-slate-200 shadow-xs">
                 <span className="text-[10px] font-black text-emerald-600 uppercase tracking-wider block flex items-center gap-1">
-                  <ArrowDown className="w-3 h-3 inline text-emerald-600" /> Cash Inflows (+)
+                  <ArrowDown className="w-3 h-3 inline text-emerald-600" /> Total Inflows (+)
                 </span>
                 <span className="text-base sm:text-lg font-mono font-black text-emerald-600 block mt-0.5">
-                  +{formatPKR(modalCashJournalData.totalCashInflows)}
+                  +{formatPKR(modalCashJournalData.totalInflows)}
                 </span>
-                <span className="text-[10px] text-slate-400 block font-medium truncate">
-                  POS Sales & Debt Collections
+                <span className="text-[10px] text-slate-500 block font-medium truncate">
+                  Cash: +{formatPKRShort(modalCashJournalData.totalCashInflows)} • Bank: +{formatPKRShort(modalCashJournalData.totalBankInflows)}
                 </span>
               </div>
 
               <div className="bg-white p-3 rounded-2xl border border-slate-200 shadow-xs">
                 <span className="text-[10px] font-black text-rose-600 uppercase tracking-wider block flex items-center gap-1">
-                  <ArrowUp className="w-3 h-3 inline text-rose-600" /> Cash Outflows (-)
+                  <ArrowUp className="w-3 h-3 inline text-rose-600" /> Total Outflows (-)
                 </span>
                 <span className="text-base sm:text-lg font-mono font-black text-rose-600 block mt-0.5">
-                  -{formatPKR(modalCashJournalData.totalCashOutflows)}
+                  -{formatPKR(modalCashJournalData.totalOutflows)}
                 </span>
-                <span className="text-[10px] text-slate-400 block font-medium truncate">
-                  Expenses & Supplier Cash
+                <span className="text-[10px] text-slate-500 block font-medium truncate">
+                  Cash: -{formatPKRShort(modalCashJournalData.totalCashOutflows)} • Bank: -{formatPKRShort(modalCashJournalData.totalBankOutflows)}
                 </span>
               </div>
 
               <div className="bg-slate-900 text-white p-3 rounded-2xl border border-slate-800 shadow-xs">
                 <div className="flex items-center justify-between">
                   <span className="text-[10px] font-black text-emerald-400 uppercase tracking-wider block">
-                    Closing Drawer Cash
+                    Closing Cash in Hand
                   </span>
                   <span className={`text-[9px] px-1.5 py-0.2 rounded font-black ${
                     modalCashJournalData.netCashFlow >= 0 ? 'bg-emerald-950 text-emerald-300 border border-emerald-800' : 'bg-rose-950 text-rose-300 border border-rose-800'
@@ -2416,10 +2666,10 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                   </span>
                 </div>
                 <span className="text-base sm:text-lg font-mono font-black text-emerald-400 block mt-0.5">
-                  {formatPKR(modalCashJournalData.closingDrawer)}
+                  {formatPKR(modalCashJournalData.closingBalance)}
                 </span>
-                <span className="text-[10px] text-slate-400 block font-medium truncate">
-                  Net Flow: {formatPKR(modalCashJournalData.netCashFlow)}
+                <span className="text-[10px] text-slate-300 block font-medium truncate">
+                  Net Flow: {formatPKR(modalCashJournalData.netCashFlow)} • Physical: {formatPKRShort(modalCashJournalData.totalCashInflows - modalCashJournalData.totalCashOutflows)}
                 </span>
               </div>
 
@@ -2435,7 +2685,7 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                   onClick={() => setCashJournalFilter('all')}
                   className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap transition-all cursor-pointer ${
                     cashJournalFilter === 'all'
-                      ? 'bg-slate-900 text-white'
+                      ? 'bg-slate-900 text-white shadow-xs'
                       : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                   }`}
                 >
@@ -2443,10 +2693,34 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                 </button>
                 <button
                   type="button"
+                  onClick={() => setCashJournalFilter('cash_only')}
+                  className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap transition-all flex items-center gap-1.5 cursor-pointer ${
+                    cashJournalFilter === 'cash_only'
+                      ? 'bg-emerald-700 text-white shadow-xs font-black'
+                      : 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                  }`}
+                  title="Filter only transactions that physically affected drawer paper notes"
+                >
+                  <Banknote className="w-3.5 h-3.5" /> Cash Drawer Only
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCashJournalFilter('bank_only')}
+                  className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap transition-all flex items-center gap-1.5 cursor-pointer ${
+                    cashJournalFilter === 'bank_only'
+                      ? 'bg-blue-600 text-white shadow-xs font-black'
+                      : 'bg-blue-50 text-blue-700 hover:bg-blue-100'
+                  }`}
+                  title="Filter only bank transfers, Raast, and cheque transactions"
+                >
+                  <Building2 className="w-3.5 h-3.5" /> Bank & Raast Only
+                </button>
+                <button
+                  type="button"
                   onClick={() => setCashJournalFilter('inflow')}
                   className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap transition-all flex items-center gap-1 cursor-pointer ${
                     cashJournalFilter === 'inflow'
-                      ? 'bg-emerald-600 text-white'
+                      ? 'bg-emerald-600 text-white shadow-xs'
                       : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
                   }`}
                 >
@@ -2457,33 +2731,11 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                   onClick={() => setCashJournalFilter('outflow')}
                   className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap transition-all flex items-center gap-1 cursor-pointer ${
                     cashJournalFilter === 'outflow'
-                      ? 'bg-rose-600 text-white'
+                      ? 'bg-rose-600 text-white shadow-xs'
                       : 'bg-rose-50 text-rose-700 hover:bg-rose-100'
                   }`}
                 >
                   <ArrowUp className="w-3 h-3" /> Outflows (-)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCashJournalFilter('cash_only')}
-                  className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap transition-all flex items-center gap-1 cursor-pointer ${
-                    cashJournalFilter === 'cash_only'
-                      ? 'bg-teal-700 text-white'
-                      : 'bg-teal-50 text-teal-800 hover:bg-teal-100'
-                  }`}
-                >
-                  <Banknote className="w-3 h-3" /> Cash Drawer Only
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCashJournalFilter('bank_only')}
-                  className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap transition-all flex items-center gap-1 cursor-pointer ${
-                    cashJournalFilter === 'bank_only'
-                      ? 'bg-blue-600 text-white'
-                      : 'bg-blue-50 text-blue-700 hover:bg-blue-100'
-                  }`}
-                >
-                  Bank / Raast / Cheque
                 </button>
               </div>
 
@@ -2510,6 +2762,16 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
 
             </div>
 
+            {/* Context Callout on Unified Cash in Hand */}
+            <div className="mx-4 sm:mx-5 mt-2.5 mb-1 px-3.5 py-2.5 rounded-2xl bg-emerald-50/90 border border-emerald-200 text-emerald-950 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 shadow-2xs">
+              <div className="flex items-center gap-2">
+                <Wallet className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span className="leading-snug">
+                  <strong>Unified Cash in Hand:</strong> Reflects your total liquid money available across <em>both physical cash in hand and all bank/online accounts</em>. Every payment made to suppliers or expenses directly deducts from this live Cash in Hand balance.
+                </span>
+              </div>
+            </div>
+
             {/* Journal Transactions Table */}
             <div className="flex-1 overflow-y-auto">
               <table className="w-full text-xs text-left">
@@ -2522,7 +2784,7 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                     <th className="py-2.5 px-3">Payment Channel</th>
                     <th className="py-2.5 px-3 text-right">Inflow (+)</th>
                     <th className="py-2.5 px-3 text-right">Outflow (-)</th>
-                    <th className="py-2.5 px-3 text-right">Drawer Balance</th>
+                    <th className="py-2.5 px-3 text-right">Cash in Hand Balance</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -2538,13 +2800,13 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                         </span>
                       </td>
                       <td className="py-2.5 px-3 font-bold text-slate-800">
-                        Opening Till Position
+                        Opening Cash in Hand
                       </td>
                       <td className="py-2.5 px-3 text-slate-500">
-                        Drawer balance carried forward from prior period
+                        Liquid cash balance (physical + bank accounts) carried forward from prior period
                       </td>
                       <td className="py-2.5 px-3 text-slate-500">
-                        Physical Cash
+                        All Channels
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono text-slate-400">—</td>
                       <td className="py-2.5 px-3 text-right font-mono text-slate-400">—</td>
@@ -2554,76 +2816,87 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                     </tr>
                   )}
 
-                  {modalCashJournalData.transactions.map((t) => (
-                    <tr key={t.id} className="hover:bg-slate-50 transition-colors">
-                      <td className="py-2.5 px-3 font-semibold text-slate-600 whitespace-nowrap text-[11px]">
-                        {new Date(t.date).toLocaleDateString('en-PK', { month: 'short', day: 'numeric', year: 'numeric' })}
-                        <span className="text-[10px] text-slate-400 block font-normal">
-                          {new Date(t.date).toLocaleTimeString('en-PK', { hour: '2-digit', minute: '2-digit' })}
-                        </span>
-                      </td>
-
-                      <td className="py-2.5 px-3 whitespace-nowrap">
-                        <span className={`px-2 py-0.5 rounded font-black text-[10px] inline-flex items-center gap-1 ${
-                          t.type === 'inflow'
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : 'bg-rose-100 text-rose-800'
-                        }`}>
-                          {t.type === 'inflow' ? (
-                            <>
-                              <ArrowDown className="w-2.5 h-2.5" /> Inflow
-                            </>
-                          ) : (
-                            <>
-                              <ArrowUp className="w-2.5 h-2.5" /> Outflow
-                            </>
-                          )}
-                        </span>
-                      </td>
-
-                      <td className="py-2.5 px-3 font-bold text-slate-800 whitespace-nowrap">
-                        {t.category}
-                      </td>
-
-                      <td className="py-2.5 px-3 min-w-[200px]">
-                        <span className="font-semibold text-slate-900 block">{t.description}</span>
-                        <div className="flex items-center gap-2 text-[10px] text-slate-500 mt-0.5">
-                          {t.entityName && <span>Party: <strong>{t.entityName}</strong></span>}
-                          {t.referenceId && (
-                            <span className="font-mono bg-slate-100 px-1 rounded text-slate-600">
-                              Ref: {t.referenceId}
+                  {modalCashJournalData.transactions.map((t) => {
+                    const { dateStr, timeStr } = formatTransactionDateTime(t.date);
+                    return (
+                      <tr key={t.id} className="hover:bg-slate-50 transition-colors">
+                        <td className="py-2.5 px-3 font-semibold text-slate-600 whitespace-nowrap text-[11px]">
+                          {dateStr}
+                          {timeStr && (
+                            <span className="text-[10px] text-slate-400 block font-normal">
+                              {timeStr}
                             </span>
                           )}
-                        </div>
-                      </td>
+                        </td>
 
-                      <td className="py-2.5 px-3 whitespace-nowrap">
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                          t.isPhysicalCash 
-                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                            : 'bg-blue-50 text-blue-700 border border-blue-200'
-                        }`}>
-                          {t.paymentMethod || (t.isPhysicalCash ? 'Cash' : 'Bank')}
-                        </span>
-                      </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <span className={`px-2 py-0.5 rounded font-black text-[10px] inline-flex items-center gap-1 ${
+                            t.type === 'inflow'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-rose-100 text-rose-800'
+                          }`}>
+                            {t.type === 'inflow' ? (
+                              <>
+                                <ArrowDown className="w-2.5 h-2.5" /> Inflow
+                              </>
+                            ) : (
+                              <>
+                                <ArrowUp className="w-2.5 h-2.5" /> Outflow
+                              </>
+                            )}
+                          </span>
+                        </td>
 
-                      <td className="py-2.5 px-3 text-right font-mono font-black text-xs whitespace-nowrap text-emerald-600">
-                        {t.type === 'inflow' ? `+${formatPKR(t.amount)}` : '—'}
-                      </td>
+                        <td className="py-2.5 px-3 font-bold text-slate-800 whitespace-nowrap">
+                          {t.category}
+                        </td>
 
-                      <td className="py-2.5 px-3 text-right font-mono font-black text-xs whitespace-nowrap text-rose-600">
-                        {t.type === 'outflow' ? `-${formatPKR(t.amount)}` : '—'}
-                      </td>
+                        <td className="py-2.5 px-3 min-w-[200px]">
+                          <span className="font-semibold text-slate-900 block">{t.description}</span>
+                          <div className="flex items-center gap-2 text-[10px] text-slate-500 mt-0.5">
+                            {t.entityName && <span>Party: <strong>{t.entityName}</strong></span>}
+                            {t.referenceId && (
+                              <span className="font-mono bg-slate-100 px-1 rounded text-slate-600">
+                                Ref: {t.referenceId}
+                              </span>
+                            )}
+                          </div>
+                        </td>
 
-                      <td className="py-2.5 px-3 text-right font-mono font-bold text-xs whitespace-nowrap text-slate-900">
-                        {t.isPhysicalCash ? (
-                          formatPKR(t.runningBalance)
-                        ) : (
-                          <span className="text-slate-400 font-normal italic text-[11px]">Bank (no till effect)</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-bold inline-flex items-center gap-1 ${
+                            t.isPhysicalCash 
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                              : 'bg-blue-50 text-blue-700 border border-blue-200'
+                          }`}>
+                            {t.isPhysicalCash ? <Banknote className="w-3 h-3 text-emerald-600" /> : <Building2 className="w-3 h-3 text-blue-600" />}
+                            {t.paymentMethod || (t.isPhysicalCash ? 'Cash' : 'Bank Transfer')}
+                          </span>
+                        </td>
+
+                        <td className="py-2.5 px-3 text-right font-mono font-black text-xs whitespace-nowrap text-emerald-600">
+                          {t.type === 'inflow' ? `+${formatPKR(t.amount)}` : '—'}
+                        </td>
+
+                        <td className="py-2.5 px-3 text-right font-mono font-black text-xs whitespace-nowrap text-rose-600">
+                          {t.type === 'outflow' ? `-${formatPKR(t.amount)}` : '—'}
+                        </td>
+
+                        <td className="py-2.5 px-3 text-right font-mono font-bold text-xs whitespace-nowrap text-slate-900">
+                          <div>
+                            <span className="font-mono font-black text-slate-900 text-xs sm:text-sm">
+                              {formatPKR(t.runningBalance)}
+                            </span>
+                            <span className={`text-[9px] block font-semibold uppercase tracking-wider ${
+                              t.isPhysicalCash ? 'text-emerald-700' : 'text-blue-700'
+                            }`}>
+                              {t.isPhysicalCash ? 'Physical Cash' : 'Bank / Online Account'}
+                            </span>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
 
                   {modalCashJournalData.transactions.length === 0 && (
                     <tr>
@@ -2640,7 +2913,7 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
             {/* Modal Footer */}
             <div className="p-3 sm:px-6 py-3 border-t border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
               <span className="text-slate-500 font-medium">
-                Showing <strong>{modalCashJournalData.filteredCount}</strong> of <strong>{modalCashJournalData.totalCount}</strong> movements • Live Drawer Balance: <strong className="text-emerald-700 font-mono">{formatPKR(cashMetrics.allTimeDrawerCash)}</strong>
+                Showing <strong>{modalCashJournalData.filteredCount}</strong> of <strong>{modalCashJournalData.totalCount}</strong> movements • Live Cash in Hand: <strong className="text-emerald-700 font-mono">{formatPKR(cashMetrics.allTimeCashInHand)}</strong> (Physical: {formatPKRShort(cashMetrics.allTimeDrawerCash)} • Bank/Online: {formatPKRShort(cashMetrics.allTimeBankCash)})
               </span>
 
               <div className="flex items-center gap-2">

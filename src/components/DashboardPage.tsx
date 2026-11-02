@@ -480,7 +480,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const cashReconciliationData = useMemo(() => {
     const expectedCashCollected = periodSales.reduce((sum, s) => sum + (Number(s.amountReceived) || 0), 0);
     const cashRefundsIssued = periodCustomerReturns
-      .filter(r => !r.settlementType || r.settlementType === 'cash_refund' || (r as any).refundMethod === 'cash')
+      .filter(r => r.refundMethod === 'cash_refund' || (r as any).refundMethod === 'cash' || (r as any).settlementType === 'cash_refund')
       .reduce((sum, r) => sum + (Number(r.totalRefundAmount) || 0), 0);
     const cashExpensesPaid = periodExpenses
       .filter(e => e.paymentMethod === 'Cash' || !e.paymentMethod)
@@ -631,11 +631,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           salesCount: 0,
         };
 
-        const itemQty = Number(item.quantity) || 1;
-        const itemRevenue = (Number(item.unitPrice) || 0) * itemQty;
+        const itemQty = item.netQuantity !== undefined ? Math.max(0, item.netQuantity) : (Number(item.quantity) || 1);
+        const itemRevenue = item.netTotalPrice !== undefined ? Math.max(0, item.netTotalPrice) : ((Number(item.unitPrice) || 0) * itemQty);
         const prodMap = new Map<string, Product>();
         if (prod.id) prodMap.set(prod.id, prod);
-        const { lineCogs: itemCost } = calculateSaleItemCogs(item, prodMap, false);
+        const { lineCogs: itemCost } = calculateSaleItemCogs(item, prodMap, true);
 
         current.unitsSold += itemQty;
         current.revenue += itemRevenue;
@@ -673,8 +673,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         const prod = products.find(p => p.id === it.productId);
         const typeName = prod?.typeName || 'Other Filters';
         const curr = typeMap.get(typeName) || { name: typeName, revenue: 0, units: 0 };
-        curr.revenue += (Number(it.unitPrice) || 0) * (Number(it.quantity) || 1);
-        curr.units += Number(it.quantity) || 1;
+        const itQty = it.netQuantity !== undefined ? Math.max(0, it.netQuantity) : (Number(it.quantity) || 1);
+        const itRev = it.netTotalPrice !== undefined ? Math.max(0, it.netTotalPrice) : ((Number(it.unitPrice) || 0) * itQty);
+        curr.revenue += itRev;
+        curr.units += itQty;
         typeMap.set(typeName, curr);
       });
     });

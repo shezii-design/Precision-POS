@@ -147,7 +147,16 @@ export const SalesPage: React.FC<SalesPageProps> = ({
         const matchInvoice = ret.saleId?.toLowerCase().includes(q);
         const matchCustomer = ret.customerName?.toLowerCase().includes(q);
         const matchNumber = ret.returnNumber?.toLowerCase().includes(q);
-        if (!matchInvoice && !matchCustomer && !matchNumber) return false;
+        const matchItems = ret.items?.some(it => 
+          (it.productName || '').toLowerCase().includes(q) ||
+          (it.internalId || '').toLowerCase().includes(q)
+        );
+        const matchesAnyFilteredSale = filteredSales.some(s => {
+          const sId = (s.id || '').toLowerCase();
+          const rSaleId = (ret.saleId || '').toLowerCase();
+          return rSaleId && (sId.includes(rSaleId) || rSaleId.includes(sId));
+        });
+        if (!matchInvoice && !matchCustomer && !matchNumber && !matchItems && !matchesAnyFilteredSale) return false;
       }
       return true;
     });
@@ -175,10 +184,10 @@ export const SalesPage: React.FC<SalesPageProps> = ({
           </p>
         </div>
 
-        {/* Metric 2: Net Sales Revenue */}
+        {/* Metric 2: Total Revenue (Net) */}
         <div className="bg-white rounded-2xl p-3 sm:p-5 border border-slate-300 shadow-lg min-w-0">
           <div className="flex items-center justify-between text-slate-500 mb-1.5 sm:mb-2">
-            <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider truncate">Net Sales</span>
+            <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider truncate">Total Revenue (Net)</span>
             <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center font-black text-xs shrink-0">
               ₨
             </div>
@@ -188,7 +197,7 @@ export const SalesPage: React.FC<SalesPageProps> = ({
           </div>
           <p className="text-[10px] sm:text-[11px] text-slate-400 mt-0.5 truncate">
             {summary.totalReturnedAmount > 0 
-              ? `Gross: ${formatPKRShort(summary.grossRevenue)} (Ret: -${formatPKRShort(summary.totalReturnedAmount)})`
+              ? `Gross: ${formatPKRShort(summary.grossRevenue)} (Returns: -${formatPKRShort(summary.totalReturnedAmount)})`
               : 'Gross sales revenue'
             }
           </p>
@@ -222,7 +231,9 @@ export const SalesPage: React.FC<SalesPageProps> = ({
             {formatPKRShort(summary.totalCashReceived)}
           </div>
           <p className="text-[10px] sm:text-[11px] text-slate-400 mt-0.5 truncate">
-            Realized cash receipts
+            {summary.totalCashRefunds > 0
+              ? `Gross: ${formatPKRShort(summary.grossCashReceived)} (Refund: -${formatPKRShort(summary.totalCashRefunds)})`
+              : 'Realized net cash receipts'}
           </p>
         </div>
 

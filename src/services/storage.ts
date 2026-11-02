@@ -3395,10 +3395,15 @@ export function isMatchingSaleId(
   referencedSaleId?: string
 ): boolean {
   if (!referencedSaleId) return false;
-  const ref = referencedSaleId.trim().toLowerCase();
-  const sId = (sale.id || '').trim().toLowerCase();
-  const sInv = ((sale as any).invoiceNumber || '').trim().toLowerCase();
-  return ref === sId || (sInv !== '' && ref === sInv);
+  const ref = referencedSaleId.trim().toLowerCase().replace(/^[#\s]+/, '');
+  const sId = (sale.id || '').trim().toLowerCase().replace(/^[#\s]+/, '');
+  const sInv = ((sale as any).invoiceNumber || '').trim().toLowerCase().replace(/^[#\s]+/, '');
+  if (ref === sId || (sInv !== '' && ref === sInv)) return true;
+  // Also match pure numeric IDs e.g. "INV-1001" and "1001"
+  const refDigits = ref.replace(/\D/g, '');
+  const sIdDigits = sId.replace(/\D/g, '');
+  if (refDigits && sIdDigits && refDigits === sIdDigits) return true;
+  return false;
 }
 
 export function isMatchingPurchaseId(
@@ -3530,6 +3535,8 @@ export function syncSalesWithReturns(
         items: cleanedItems,
         hasReturns: false,
         totalReturnedAmount: 0,
+        totalCashRefunded: 0,
+        netAmountReceived: sale.amountReceived,
         netAmount: sale.totalAmount,
         netBalanceDue: sale.balanceDue,
         returnedItemsCount: 0,
@@ -3563,10 +3570,17 @@ export function syncSalesWithReturns(
     const totalUnitsReturned = updatedItems.reduce((sum, it) => sum + (it.returnedQuantity || 0), 0);
     const netAmount = Math.max(0, (sale.totalAmount || 0) - totalRefunds);
 
+    // Track total cash/bank refunds issued on this sale
+    const totalCashRefunds = linkedReturns
+      .filter(r => r.refundMethod === 'cash_refund' || r.refundMethod === 'bank_refund' || (r as any).refundMethod === 'cash')
+      .reduce((sum, r) => sum + (Number(r.totalRefundAmount) || 0), 0);
+
     const isCreditOrPartial = sale.paymentType === 'credit' || sale.paymentType === 'partial' || (sale.balanceDue > 0);
     const netBalanceDue = isCreditOrPartial 
       ? Math.max(0, netAmount - (Number(sale.amountReceived) || 0))
       : 0;
+
+    const netAmountReceived = Math.max(0, (Number(sale.amountReceived) || 0) - totalCashRefunds);
 
     const returnSummaries: SaleReturnSummary[] = linkedReturns.map(r => ({
       returnId: r.id,
@@ -3583,6 +3597,8 @@ export function syncSalesWithReturns(
       items: updatedItems,
       hasReturns: totalRefunds > 0 || totalUnitsReturned > 0,
       totalReturnedAmount: totalRefunds,
+      totalCashRefunded: totalCashRefunds,
+      netAmountReceived,
       netAmount,
       netBalanceDue,
       returnedItemsCount: totalUnitsReturned,

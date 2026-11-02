@@ -540,7 +540,7 @@ export const CustomerDetailsPage: React.FC<CustomerDetailsPageProps> = ({
             <div className="p-3 bg-slate-200 rounded-2xl border border-slate-100">
               <span className="text-[10px] font-bold text-slate-400 uppercase">Total Sales Value</span>
               <div className="text-base font-black text-slate-900 mt-0.5 truncate">
-                {formatPKR(customerSales.reduce((s, x) => s + (x.totalAmount || 0), 0))}
+                {formatPKR(customerSales.reduce((s, x) => s + (x.netAmount !== undefined ? x.netAmount : (x.totalAmount || 0)), 0))}
               </div>
             </div>
           </div>

@@ -493,6 +493,8 @@ export interface Sale {
   netBalanceDue?: number; // Adjusted remaining balance due if credit/partial
   returnedItemsCount?: number; // Total units returned across all items
   returnsList?: SaleReturnSummary[]; // Summary list of linked returns/credit notes
+  netAmountReceived?: number; // Net cash retained after cash refunds
+  totalCashRefunded?: number; // Total cash/bank refunded on returns for this invoice
   createdAt: string;
   updatedAt?: string;
 }

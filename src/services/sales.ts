@@ -208,6 +208,17 @@ export function calculateSaleCogs(
   return roundCurrency(rawCost);
 }
 
+function matchesSaleId(sale: Sale, refId?: string): boolean {
+  if (!refId) return false;
+  const ref = refId.trim().toLowerCase().replace(/^[#\s]+/, '');
+  const sId = (sale.id || '').trim().toLowerCase().replace(/^[#\s]+/, '');
+  const sInv = ((sale as any).invoiceNumber || '').trim().toLowerCase().replace(/^[#\s]+/, '');
+  if (ref === sId || (sInv !== '' && ref === sInv)) return true;
+  const rNum = ref.replace(/\D/g, '');
+  const sNum = sId.replace(/\D/g, '');
+  return Boolean(rNum && sNum && rNum === sNum);
+}
+
 /**
  * Calculates aggregate stats for a list of sales using the unified financial metrics engine.
  */
@@ -219,20 +230,46 @@ export function calculateSalesSummary(
   // Aggregate return metrics if returns were already baked into individual sales
   let salesLevelReturnsAmount = 0;
   let totalUnitsReturned = 0;
+  let salesLevelCashRefunds = 0;
 
   for (const s of sales) {
     if (s.totalReturnedAmount && s.totalReturnedAmount > 0) {
       salesLevelReturnsAmount = addFinancial(salesLevelReturnsAmount, s.totalReturnedAmount);
+      if (s.totalCashRefunded !== undefined && s.totalCashRefunded > 0) {
+        salesLevelCashRefunds = addFinancial(salesLevelCashRefunds, s.totalCashRefunded);
+      } else if (s.paymentType === 'cash' || s.amountReceived >= s.totalAmount) {
+        salesLevelCashRefunds = addFinancial(salesLevelCashRefunds, s.totalReturnedAmount);
+      }
     }
     if (s.returnedItemsCount && s.returnedItemsCount > 0) {
       totalUnitsReturned += s.returnedItemsCount;
     }
   }
 
-  // If separate customerReturns array passed and sales didn't already have return amounts aggregated
-  const effectiveReturns: CustomerReturn[] = (customerReturns && customerReturns.length > 0)
-    ? customerReturns
-    : (salesLevelReturnsAmount > 0 ? [{ id: 'synthetic-sales-returns', totalRefundAmount: salesLevelReturnsAmount } as any] : []);
+  // Filter returns that either directly reference one of the sales or were passed as scoped returns
+  let effectiveReturns: CustomerReturn[] = [];
+  if (customerReturns && customerReturns.length > 0) {
+    const matchingRet = customerReturns.filter(ret => {
+      if (!ret.saleId) return true; // Ad-hoc returns within scope
+      return sales.some(s => matchesSaleId(s, ret.saleId));
+    });
+
+    if (matchingRet.length > 0) {
+      effectiveReturns = matchingRet;
+    } else if (salesLevelReturnsAmount > 0) {
+      effectiveReturns = [{
+        id: 'synthetic-sales-returns',
+        totalRefundAmount: salesLevelReturnsAmount,
+        refundMethod: salesLevelCashRefunds > 0 ? 'cash_refund' : 'khata_credit',
+      } as any];
+    }
+  } else if (salesLevelReturnsAmount > 0) {
+    effectiveReturns = [{
+      id: 'synthetic-sales-returns',
+      totalRefundAmount: salesLevelReturnsAmount,
+      refundMethod: salesLevelCashRefunds > 0 ? 'cash_refund' : 'khata_credit',
+    } as any];
+  }
 
   const metrics = calculateUnifiedMetrics({
     sales,
@@ -247,7 +284,9 @@ export function calculateSalesSummary(
     netRevenue: metrics.netRevenue,
     totalReturnedAmount: metrics.salesReturnsAmount,
     totalUnitsReturned,
-    totalCashReceived: metrics.totalCashReceived,
+    totalCashReceived: metrics.totalCashReceived, // Net Realized Cash
+    grossCashReceived: metrics.grossCashReceived, // Gross cash receipts before refunds
+    totalCashRefunds: metrics.totalCashRefunds,   // Total cash refunded to customers
     totalCreditOutstanding: metrics.totalCreditOutstanding,
     totalDiscountGiven: metrics.salesDiscounts,
     totalItemsSold: metrics.totalItemsSold,

@@ -69,7 +69,9 @@ export interface UnifiedSalesAndProfitMetrics {
   netRevenue: number;           // True Net Sales: max(0, grossRevenue - salesReturnsAmount)
 
   // Realized Cash & Receivables
-  totalCashReceived: number;    // Cash receipts realized on sales
+  totalCashReceived: number;    // Cash receipts realized on sales (net of cash refunds)
+  grossCashReceived: number;    // Gross cash collections before refunds
+  totalCashRefunds: number;     // Cash refunds issued on returns
   totalCreditOutstanding: number; // Balance due on credit sales (accounting for return adjustments)
 
   // Cost of Goods Sold (COGS)
@@ -160,10 +162,12 @@ export function calculateUnifiedMetrics(params: {
   // 1. Sales & Revenue Aggregations
   let grossRevenue = 0;
   let salesDiscounts = 0;
-  let totalCashReceived = 0;
+  let grossCashReceived = 0;
   let totalCreditOutstanding = 0;
   let totalItemsSold = 0;
   let fifoCOGS = 0;
+  let saleEmbeddedReturnsAmount = 0;
+  let saleEmbeddedCashRefunds = 0;
 
   for (const s of sales) {
     const saleTotal = safeFinancialNumber(s.totalAmount, 0);
@@ -177,8 +181,18 @@ export function calculateUnifiedMetrics(params: {
 
     grossRevenue = addFinancial(grossRevenue, saleTotal);
     salesDiscounts = addFinancial(salesDiscounts, saleDiscount);
-    totalCashReceived = addFinancial(totalCashReceived, saleReceived);
+    grossCashReceived = addFinancial(grossCashReceived, saleReceived);
     totalCreditOutstanding = addFinancial(totalCreditOutstanding, saleCredit);
+
+    if (s.hasReturns && s.totalReturnedAmount) {
+      saleEmbeddedReturnsAmount = addFinancial(saleEmbeddedReturnsAmount, s.totalReturnedAmount);
+      if (s.totalCashRefunded !== undefined && s.totalCashRefunded > 0) {
+        saleEmbeddedCashRefunds = addFinancial(saleEmbeddedCashRefunds, s.totalCashRefunded);
+      } else if (s.paymentType === 'cash' || s.amountReceived >= s.totalAmount) {
+        // If it was a cash sale, the returned amount refunded cash
+        saleEmbeddedCashRefunds = addFinancial(saleEmbeddedCashRefunds, s.totalReturnedAmount);
+      }
+    }
 
     // Sold items count (respecting netQuantity if returned)
     if (s.items && s.items.length > 0) {
@@ -199,34 +213,53 @@ export function calculateUnifiedMetrics(params: {
   let salesReturnsAmount = 0;
   let restockFeesCollected = 0;
   let damagedLoss = 0;
+  let totalCashRefunds = 0;
 
-  for (const r of customerReturns) {
-    const refund = safeFinancialNumber(
-      r.totalRefundAmount ?? (r as any).totalReturnAmount ?? r.subtotal,
-      0
-    );
-    const fee = safeFinancialNumber(
-      r.deductionOrRestockFee ?? (r as any).restockFee,
-      0
-    );
-    salesReturnsAmount = addFinancial(salesReturnsAmount, refund);
-    restockFeesCollected = addFinancial(restockFeesCollected, fee);
+  if (customerReturns && customerReturns.length > 0) {
+    for (const r of customerReturns) {
+      const refund = safeFinancialNumber(
+        r.totalRefundAmount ?? (r as any).totalReturnAmount ?? r.subtotal,
+        0
+      );
+      const fee = safeFinancialNumber(
+        r.deductionOrRestockFee ?? (r as any).restockFee,
+        0
+      );
+      salesReturnsAmount = addFinancial(salesReturnsAmount, refund);
+      restockFeesCollected = addFinancial(restockFeesCollected, fee);
 
-    // Damaged / scrap write-off value
-    if (r.items && r.items.length > 0) {
-      for (const it of r.items) {
-        if (it.condition === 'damaged' || it.condition === 'scrap' || (it as any).action === 'scrap') {
-          const prod = prodMap.get(it.productId) || (it.internalId ? prodMap.get(it.internalId) : undefined);
-          const unitCost = safeFinancialNumber(
-            (it as any).costPrice ?? prod?.costPrice ?? (it as any).unitCost ?? it.returnRate,
-            0
-          );
-          const qty = safeFinancialNumber(it.quantity, 1);
-          damagedLoss = addFinancial(damagedLoss, unitCost * qty);
+      // Track cash refunds paid back to customer
+      const isCashRefund = r.refundMethod === 'cash_refund' || 
+                           r.refundMethod === 'bank_refund' || 
+                           (r as any).refundMethod === 'cash' || 
+                           (r as any).settlementType === 'cash_refund';
+      if (isCashRefund) {
+        totalCashRefunds = addFinancial(totalCashRefunds, refund);
+      }
+
+      // Damaged / scrap write-off value
+      if (r.items && r.items.length > 0) {
+        for (const it of r.items) {
+          if (it.condition === 'damaged' || it.condition === 'scrap' || (it as any).action === 'scrap') {
+            const prod = prodMap.get(it.productId) || (it.internalId ? prodMap.get(it.internalId) : undefined);
+            const unitCost = safeFinancialNumber(
+              (it as any).costPrice ?? prod?.costPrice ?? (it as any).unitCost ?? it.returnRate,
+              0
+            );
+            const qty = safeFinancialNumber(it.quantity, 1);
+            damagedLoss = addFinancial(damagedLoss, unitCost * qty);
+          }
         }
       }
     }
+  } else if (saleEmbeddedReturnsAmount > 0) {
+    // If customerReturns array was empty but sales had baked-in return amounts
+    salesReturnsAmount = saleEmbeddedReturnsAmount;
+    totalCashRefunds = saleEmbeddedCashRefunds;
   }
+
+  // Realized Net Cash Received = Gross cash receipts minus cash refunds paid back to customers
+  const totalCashReceived = Math.max(0, roundCurrency(subtractFinancial(grossCashReceived, totalCashRefunds)));
 
   // 3. True Net Sales Revenue
   const netRevenue = Math.max(0, roundCurrency(subtractFinancial(grossRevenue, salesReturnsAmount)));
@@ -302,6 +335,8 @@ export function calculateUnifiedMetrics(params: {
     restockFeesCollected: roundCurrency(restockFeesCollected),
     netRevenue,
     totalCashReceived: roundCurrency(totalCashReceived),
+    grossCashReceived: roundCurrency(grossCashReceived),
+    totalCashRefunds: roundCurrency(totalCashRefunds),
     totalCreditOutstanding: roundCurrency(totalCreditOutstanding),
     fifoCOGS: roundCurrency(fifoCOGS),
     damagedLoss: roundCurrency(damagedLoss),

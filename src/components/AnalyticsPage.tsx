@@ -129,7 +129,7 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
         return d >= monthStart && d <= monthEnd;
       });
 
-      const revenue = monthlySales.reduce((sum, s) => sum + (s.totalAmount || 0), 0);
+      const revenue = monthlySales.reduce((sum, s) => sum + (s.netAmount !== undefined ? s.netAmount : (s.totalAmount || 0)), 0);
       const units = monthlySales.reduce((sum, s) => sum + (s.items || []).reduce((acc, it) => acc + (it.netQuantity !== undefined ? it.netQuantity : (it.quantity || 1)), 0), 0);
 
       data.push({

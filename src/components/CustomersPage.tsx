@@ -134,7 +134,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
         ...cust,
         computedBalance: balance,
         salesCount: custSales.length,
-        totalSalesValue: custSales.reduce((s, x) => s + (x.totalAmount || 0), 0),
+        totalSalesValue: custSales.reduce((s, x) => s + (x.netAmount !== undefined ? x.netAmount : (x.totalAmount || 0)), 0),
         machineCount,
         totalDemandItems,
       };
