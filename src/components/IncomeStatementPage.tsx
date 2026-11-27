@@ -49,13 +49,59 @@ import {
   ArrowUp,
   ArrowDown,
   ArrowRight,
-  Info
+  Info,
+  ChevronDown,
+  ChevronUp,
+  Package,
+  ShieldCheck,
+  AlertTriangle,
+  Percent,
+  ExternalLink,
+  Sparkles
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { calculateSaleCogs } from '../services/sales';
 import { addFinancial, subtractFinancial, roundCurrency, safeFinancialNumber } from '../services/financialMath';
 import { calculateUnifiedMetrics, UNIFIED_EXPENSE_CATEGORIES, buildProductLookupMap } from '../services/unifiedFinancialMetrics';
 import { calculateVendorBalance } from '../services/storage';
+
+export interface SupplierItemPerformance {
+  productId: string;
+  internalId: string;
+  productName: string;
+  brandName: string;
+  typeName: string;
+  quantitySold: number;
+  avgSellingPrice: number;
+  unitCost: number;
+  revenueGenerated: number;
+  cogs: number;
+  grossProfit: number;
+  grossMarginPercent: number;
+  cashInHand: number;
+  receivables: number;
+}
+
+export interface SupplierFinancialIntelligence {
+  id: string;
+  name: string;
+  phone?: string;
+  contactPerson?: string;
+  itemsSold: number;
+  distinctProductsCount: number;
+  revenueGenerated: number;
+  cogs: number;
+  grossProfit: number;
+  grossMarginPercent: number;
+  cashInHand: number;
+  receivables: number;
+  currentPayable: number;
+  recommendedPayback: number;
+  paybackCoverageRatio: number;
+  advisoryStatus: 'full_settlement' | 'partial_advised' | 'no_due' | 'advance' | 'cash_constrained';
+  advisoryNote: string;
+  itemsList: SupplierItemPerformance[];
+}
 
 interface IncomeStatementPageProps {
   sales: Sale[];
@@ -73,6 +119,7 @@ interface IncomeStatementPageProps {
   onGoToView: (view: AppWorkspaceView) => void;
   onViewInvoice?: (sale: Sale) => void;
   onViewPurchase?: (purchase: Purchase) => void;
+  onOpenCashModal?: (vendorId?: string, editingEntry?: VendorLedgerEntry | null, initialPurchaseId?: string, initialEntryType?: any) => void;
 }
 
 const EXPENSE_CATEGORIES: ExpenseCategory[] = [
@@ -232,12 +279,20 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
   onGoToView,
   onViewInvoice,
   onViewPurchase,
+  onOpenCashModal,
 }) => {
   const [period, setPeriod] = useState<IncomeStatementPeriod>('this_month');
   const [customStartDate, setCustomStartDate] = useState<string>('');
   const [customEndDate, setCustomEndDate] = useState<string>('');
   const [activeTab, setActiveTab] = useState<'statement' | 'expenses_manager'>('statement');
   const [compareWithPrevious, setCompareWithPrevious] = useState<boolean>(false);
+
+  // Supplier Intelligence & Payback Advisory Interactive State
+  const [paybackBufferPercent, setPaybackBufferPercent] = useState<number>(70);
+  const [expandedSupplierIds, setExpandedSupplierIds] = useState<Set<string>>(new Set());
+  const [supplierSearchQuery, setSupplierSearchQuery] = useState<string>('');
+  const [supplierFilterType, setSupplierFilterType] = useState<'all' | 'with_payables' | 'with_sales' | 'settled'>('all');
+  const [supplierSortBy, setSupplierSortBy] = useState<'payable' | 'revenue' | 'profit' | 'cashInHand' | 'recommended'>('payable');
 
   // Cash in Hand & Cash Flow Journal Modal State
   const [showCashJournalModal, setShowCashJournalModal] = useState<boolean>(false);
@@ -467,64 +522,6 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
     return calculateStatementForDates(dateBoundaries.prevStart, dateBoundaries.prevEnd);
   }, [dateBoundaries, sales, purchases, customerReturns, vendorReturns, expenses, products]);
 
-  // Advanced Financial & Supplier Distribution Breakdown
-  const advancedBreakdown = useMemo(() => {
-    const targetSales = sales.filter(s => isDateInRange(s.date || s.createdAt, dateBoundaries.start, dateBoundaries.end));
-
-    const prodMap = buildProductLookupMap(products);
-    const vendorMap = new Map<string, { id: string; name: string; revenueGenerated: number; itemsSold: number; currentPayable: number }>();
-
-    for (const v of vendors) {
-      vendorMap.set(v.id, {
-        id: v.id,
-        name: v.businessName || 'Supplier',
-        revenueGenerated: 0,
-        itemsSold: 0,
-        currentPayable: calculateVendorBalance(v.id, vendors, purchases, sales, vendorLedger, v.businessName),
-      });
-    }
-
-    const unassigned = { id: 'unassigned', name: 'Unassigned / Direct', revenueGenerated: 0, itemsSold: 0, currentPayable: 0 };
-
-    for (const s of targetSales) {
-      if (s.items) {
-        for (const item of s.items) {
-          const prod = prodMap.get(item.productId) || prodMap.get(item.internalId);
-          const lineVal = safeFinancialNumber(item.netLineTotal ?? (item.quantity * item.unitPrice), 0);
-          const qty = item.netQuantity !== undefined ? item.netQuantity : item.quantity;
-
-          let matchedVendorId: string | null = null;
-          if (prod && prod.vendorId && vendorMap.has(prod.vendorId)) {
-            matchedVendorId = prod.vendorId;
-          } else {
-            for (const v of vendors) {
-              if (v.linkedProductIds && v.linkedProductIds.includes(item.productId)) {
-                matchedVendorId = v.id;
-                break;
-              }
-            }
-          }
-
-          if (matchedVendorId && vendorMap.has(matchedVendorId)) {
-            const vObj = vendorMap.get(matchedVendorId)!;
-            vObj.revenueGenerated += lineVal;
-            vObj.itemsSold += qty;
-          } else {
-            unassigned.revenueGenerated += lineVal;
-            unassigned.itemsSold += qty;
-          }
-        }
-      }
-    }
-
-    const supplierList = Array.from(vendorMap.values()).filter(v => v.revenueGenerated > 0 || v.currentPayable !== 0);
-    if (unassigned.revenueGenerated > 0) supplierList.push(unassigned);
-
-    return {
-      supplierList,
-    };
-  }, [sales, purchases, vendorLedger, vendorReturns, products, vendors, dateBoundaries]);
-
   // Master Chronological Cash Movement Journal (All Inflows & Outflows)
   const allCashTransactions = useMemo(() => {
     interface CashJournalItem {
@@ -545,25 +542,51 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
     // 1. Direct Sales Counter Checkout Cash
     for (const s of sales) {
       const saleDate = s.date || s.createdAt || new Date().toISOString();
+
+      // Strictly verify if this sale was made on credit (unpaid / charged to customer Khata)
+      const isCreditSale = 
+        s.paymentType === 'credit' || 
+        s.paymentStatus === 'credit' || 
+        (typeof s.paymentMethod === 'string' && s.paymentMethod.toLowerCase() === 'credit') ||
+        (Number(s.balanceDue) >= Number(s.totalAmount) && Number(s.totalAmount) > 0 && (Number(s.amountReceived) || 0) <= 0) ||
+        ((Number(s.amountReceived) || 0) <= 0 && Number(s.totalAmount) > 0 && s.paymentType !== 'cash');
+
+      if (isCreditSale) {
+        // Pure credit sales have ZERO cash collected at counter checkout!
+        continue;
+      }
+
+      const totalAmt = Number(s.totalAmount) || 0;
+      const balDue = Number(s.netBalanceDue !== undefined ? s.netBalanceDue : s.balanceDue) || 0;
       const rawRecv = Number(s.amountReceived) || 0;
-      if (rawRecv <= 0) continue;
+
+      // Actual cash collected at counter checkout cannot exceed totalAmt - balDue (if partial/credit balance tracked)
+      let maxPossibleCash = rawRecv;
+      if (s.paymentType === 'partial' || s.paymentStatus === 'partial' || balDue > 0) {
+        maxPossibleCash = Math.min(rawRecv, Math.max(0, totalAmt - balDue));
+      }
+
+      if (maxPossibleCash <= 0) continue;
 
       // Check if customer ledger has separate payment entries referencing this sale
       // Exclude credit notes from returns (CLE-CR-...) which are non-cash accounting adjustments!
       const linkedCustLedgerPayments = (customerLedger || [])
         .filter(e => 
-          (isMatchingSaleRef(e.referenceId, s.id, (s as any).invoiceNumber) || isMatchingSaleRef(e.billNumber, s.id, (s as any).invoiceNumber)) && 
-          e.type === 'payment_received' &&
+          (isMatchingSaleRef(e.referenceId, s.id, (s as any).invoiceNumber) || 
+           isMatchingSaleRef(e.billNumber, s.id, (s as any).invoiceNumber) ||
+           e.id === `cleg-pay-${s.id}` ||
+           e.id === `CLE-PAY-${s.id}` ||
+           e.id.includes(s.id)) && 
+          (e.type === 'payment_received' || (e.type as string) === 'credit') &&
           !e.id.startsWith('CLE-CR-') &&
           !(e.entryCode && e.entryCode.toLowerCase().includes('credit note')) &&
           !(e.description && e.description.toLowerCase().includes('credit note'))
         )
         .reduce((sum, e) => sum + (Number(e.amount ?? e.credit) || 0), 0);
 
-      const checkoutReceived = Math.max(0, rawRecv - linkedCustLedgerPayments);
+      const checkoutReceived = Math.max(0, maxPossibleCash - linkedCustLedgerPayments);
       if (checkoutReceived > 0) {
-        // If sale was partial or credit, any checkout cash received at the counter is physical cash
-        const payMethod = s.paymentMethod && s.paymentMethod !== 'Credit' ? s.paymentMethod : 'Cash';
+        const payMethod = s.paymentMethod && s.paymentMethod.toLowerCase() !== 'credit' ? s.paymentMethod : 'Cash';
         list.push({
           id: `sale-cash-${s.id}`,
           date: saleDate,
@@ -589,6 +612,22 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
         (cle.description && cle.description.toLowerCase().includes('sales return'));
 
       if (isCreditNote) continue;
+
+      // If this ledger entry is a synthetic checkout payment for an invoice that was on credit, ignore it!
+      if (cle.id.startsWith('cleg-pay-') || cle.id.startsWith('CLE-PAY-')) {
+        const saleRef = cle.referenceId || cle.billNumber || cle.id.replace(/^(cleg-pay-|CLE-PAY-)/, '');
+        const matchedSale = sales.find(s => s.id === saleRef || (s as any).invoiceNumber === saleRef);
+        if (matchedSale) {
+          const isCredit = 
+            matchedSale.paymentType === 'credit' || 
+            matchedSale.paymentStatus === 'credit' || 
+            (typeof matchedSale.paymentMethod === 'string' && matchedSale.paymentMethod.toLowerCase() === 'credit') ||
+            (Number(matchedSale.balanceDue) >= Number(matchedSale.totalAmount) && Number(matchedSale.totalAmount) > 0 && (Number(matchedSale.amountReceived) || 0) <= 0);
+          if (isCredit) {
+            continue; // Must NEVER treat checkout payment row of a credit sale as cash inflow!
+          }
+        }
+      }
 
       if (cle.type === 'payment_received') {
         const amt = Number(cle.amount ?? cle.credit) || 0;
@@ -735,7 +774,11 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
       // (Exclude debit notes VLE-VR-... and adjustment entries)
       const linkedVendorPayments = (vendorLedger || [])
         .filter(e => 
-          (isMatchingBillRef(e.referenceId, pur.id, pur.billNumber) || isMatchingBillRef(e.billNumber, pur.id, pur.billNumber)) && 
+          (isMatchingBillRef(e.referenceId, pur.id, pur.billNumber) || 
+           isMatchingBillRef(e.billNumber, pur.id, pur.billNumber) ||
+           e.id === `CSH-PUR-${pur.id}` ||
+           e.id === `vleg-pay-${pur.id}` ||
+           e.id.includes(pur.id)) && 
           (e.type === 'cash_sent' || (e.type as string) === 'debit') &&
           !e.id.startsWith('VLE-VR-') &&
           !(e.entryCode && e.entryCode.toLowerCase().includes('debit note')) &&
@@ -820,7 +863,37 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
       }
     }
 
-    return list.sort((a, b) => parseToCalendarTimestamp(a.date) - parseToCalendarTimestamp(b.date));
+    // 8. Master deduplication pass: eliminate duplicate transactions across checkouts and ledgers
+    const uniqueList: CashJournalItem[] = [];
+    const seenTxIds = new Set<string>();
+    const seenTxTuples = new Set<string>();
+
+    for (const tx of list) {
+      if (!tx || !tx.id) continue;
+      if (seenTxIds.has(tx.id)) continue;
+
+      const dateDay = (tx.date || '').slice(0, 10);
+      const roundedAmt = Math.round(tx.amount);
+      const cleanRef = (tx.referenceId || '').trim().toLowerCase().replace(/^[#\s]+/, '');
+
+      let tupleKey = '';
+      if (cleanRef && roundedAmt > 0) {
+        tupleKey = `${tx.type}:${cleanRef}:${roundedAmt}:${dateDay}`;
+      } else if (roundedAmt > 0 && tx.entityName) {
+        const entClean = tx.entityName.trim().toLowerCase();
+        tupleKey = `${tx.type}:${entClean}:${roundedAmt}:${dateDay}`;
+      }
+
+      if (tupleKey && seenTxTuples.has(tupleKey)) {
+        continue;
+      }
+
+      seenTxIds.add(tx.id);
+      if (tupleKey) seenTxTuples.add(tupleKey);
+      uniqueList.push(tx);
+    }
+
+    return uniqueList.sort((a, b) => parseToCalendarTimestamp(a.date) - parseToCalendarTimestamp(b.date));
   }, [sales, customerLedger, customerReturns, vendorReturns, expenses, purchases, vendorLedger]);
 
   // Period Cash Flow & Cash in Hand Liquidity Metrics (Physical Drawer + Bank/Online Accounts)
@@ -960,6 +1033,384 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
       allTransactionsCount: allCashTransactions.length,
     };
   }, [allCashTransactions, dateBoundaries, statement]);
+
+  // Advanced Supplier Financial Intelligence & Payback Advisory Engine
+  const advancedBreakdown = useMemo(() => {
+    const targetSales = sales.filter(s => isDateInRange(s.date || s.createdAt, dateBoundaries.start, dateBoundaries.end));
+    const prodMap = buildProductLookupMap(products);
+
+    // Build comprehensive product-to-vendor lookup map
+    const productToVendorMap = new Map<string, string>();
+
+    // 1. Direct product.vendorId
+    for (const p of products) {
+      if (p.vendorId) {
+        productToVendorMap.set(p.id, p.vendorId);
+        if (p.internalId) productToVendorMap.set(p.internalId, p.vendorId);
+      }
+    }
+
+    // 2. Vendor linkedProductIds
+    for (const v of vendors) {
+      if (v.linkedProductIds && Array.isArray(v.linkedProductIds)) {
+        for (const pid of v.linkedProductIds) {
+          if (!productToVendorMap.has(pid)) {
+            productToVendorMap.set(pid, v.id);
+          }
+        }
+      }
+    }
+
+    // 3. Purchase items history (if product has historical purchase bills from a vendor)
+    for (const pur of purchases) {
+      if (pur.vendorId && pur.items && Array.isArray(pur.items)) {
+        for (const pi of pur.items) {
+          if (pi.productId && !productToVendorMap.has(pi.productId)) {
+            productToVendorMap.set(pi.productId, pur.vendorId);
+          }
+          if (pi.internalId && !productToVendorMap.has(pi.internalId)) {
+            productToVendorMap.set(pi.internalId, pur.vendorId);
+          }
+        }
+      }
+    }
+
+    // Mutable supplier accumulator
+    interface MutableSupplierData {
+      id: string;
+      name: string;
+      phone?: string;
+      contactPerson?: string;
+      revenueGenerated: number;
+      cogs: number;
+      grossProfit: number;
+      grossMarginPercent: number;
+      cashInHand: number;
+      receivables: number;
+      itemsSold: number;
+      currentPayable: number;
+      recommendedPayback: number;
+      paybackCoverageRatio: number;
+      advisoryStatus: 'full_settlement' | 'partial_advised' | 'no_due' | 'advance' | 'cash_constrained';
+      advisoryNote: string;
+      itemsMap: Map<string, SupplierItemPerformance>;
+    }
+
+    const vendorMap = new Map<string, MutableSupplierData>();
+
+    for (const v of vendors) {
+      vendorMap.set(v.id, {
+        id: v.id,
+        name: v.businessName || 'Supplier',
+        phone: v.phone || v.secondaryPhone,
+        contactPerson: v.contactPerson,
+        revenueGenerated: 0,
+        cogs: 0,
+        grossProfit: 0,
+        grossMarginPercent: 0,
+        cashInHand: 0,
+        receivables: 0,
+        itemsSold: 0,
+        currentPayable: calculateVendorBalance(v.id, vendors, purchases, sales, vendorLedger, v.businessName),
+        recommendedPayback: 0,
+        paybackCoverageRatio: 0,
+        advisoryStatus: 'no_due',
+        advisoryNote: '',
+        itemsMap: new Map<string, SupplierItemPerformance>(),
+      });
+    }
+
+    const unassigned: MutableSupplierData = {
+      id: 'unassigned',
+      name: 'Direct / Unassigned Products',
+      revenueGenerated: 0,
+      cogs: 0,
+      grossProfit: 0,
+      grossMarginPercent: 0,
+      cashInHand: 0,
+      receivables: 0,
+      itemsSold: 0,
+      currentPayable: 0,
+      recommendedPayback: 0,
+      paybackCoverageRatio: 0,
+      advisoryStatus: 'no_due',
+      advisoryNote: 'Directly sourced inventory without vendor debt.',
+      itemsMap: new Map<string, SupplierItemPerformance>(),
+    };
+
+    // Iterate through all period sales to attribute revenues, COGS, profit, and realized cash
+    for (const s of targetSales) {
+      if (!s.items || !Array.isArray(s.items)) continue;
+
+      // Realization ratio for this specific sale
+      const isCreditSale = 
+        s.paymentType === 'credit' || 
+        s.paymentStatus === 'credit' || 
+        (typeof s.paymentMethod === 'string' && s.paymentMethod.toLowerCase() === 'credit') ||
+        (Number(s.balanceDue) >= Number(s.totalAmount) && Number(s.totalAmount) > 0 && (Number(s.amountReceived) || 0) <= 0);
+
+      const saleTotal = safeFinancialNumber(s.totalAmount, 0);
+      let saleCashReceived = 0;
+      if (isCreditSale) {
+        saleCashReceived = 0;
+      } else if (s.paymentType === 'cash') {
+        saleCashReceived = saleTotal;
+      } else {
+        saleCashReceived = Math.min(saleTotal, Math.max(0, safeFinancialNumber(s.amountReceived, saleTotal)));
+      }
+
+      const saleCashRatio = saleTotal > 0 ? (saleCashReceived / saleTotal) : 1;
+
+      for (const item of s.items) {
+        const qty = safeFinancialNumber(item.netQuantity !== undefined ? item.netQuantity : item.quantity, 0);
+        if (qty <= 0) continue;
+
+        const prod = prodMap.get(item.productId) || prodMap.get(item.internalId);
+        const lineRevenue = safeFinancialNumber(item.netLineTotal ?? (qty * item.unitPrice), 0);
+
+        // Accurate COGS calculation: priority FIFO cogs -> fifoCost * qty -> item.costPrice * qty -> prod.costPrice * qty
+        const lineCogs = safeFinancialNumber(
+          item.cogs ?? (item.fifoCost ? item.fifoCost * qty : (item.costPrice ? item.costPrice * qty : (prod?.costPrice ? prod.costPrice * qty : 0))),
+          0
+        );
+        const lineCashInHand = Math.round(lineRevenue * saleCashRatio);
+        const lineReceivable = Math.max(0, lineRevenue - lineCashInHand);
+
+        // Resolve vendor
+        let matchedVendorId = productToVendorMap.get(item.productId) || productToVendorMap.get(item.internalId);
+        if (!matchedVendorId && prod && prod.vendorId) {
+          matchedVendorId = prod.vendorId;
+        }
+
+        const targetVendor = (matchedVendorId && vendorMap.has(matchedVendorId)) 
+          ? vendorMap.get(matchedVendorId)! 
+          : unassigned;
+
+        // Aggregate vendor totals
+        targetVendor.revenueGenerated += lineRevenue;
+        targetVendor.cogs += lineCogs;
+        targetVendor.cashInHand += lineCashInHand;
+        targetVendor.receivables += lineReceivable;
+        targetVendor.itemsSold += qty;
+
+        // Aggregate item breakdown
+        const itemKey = item.productId || item.internalId || item.productName || 'unknown-item';
+        let itemPerf = targetVendor.itemsMap.get(itemKey);
+        if (!itemPerf) {
+          const itemCost = safeFinancialNumber(item.fifoCost || item.costPrice || prod?.costPrice, 0);
+          itemPerf = {
+            productId: item.productId || '',
+            internalId: item.internalId || prod?.internalId || '',
+            productName: item.productName || prod?.name || 'Unnamed Item',
+            brandName: item.brandName || prod?.brandName || '',
+            typeName: item.typeName || prod?.typeName || '',
+            quantitySold: 0,
+            avgSellingPrice: item.unitPrice || 0,
+            unitCost: itemCost,
+            revenueGenerated: 0,
+            cogs: 0,
+            grossProfit: 0,
+            grossMarginPercent: 0,
+            cashInHand: 0,
+            receivables: 0,
+          };
+          targetVendor.itemsMap.set(itemKey, itemPerf);
+        }
+
+        itemPerf.quantitySold += qty;
+        itemPerf.revenueGenerated += lineRevenue;
+        itemPerf.cogs += lineCogs;
+        itemPerf.grossProfit = itemPerf.revenueGenerated - itemPerf.cogs;
+        itemPerf.grossMarginPercent = itemPerf.revenueGenerated > 0 
+          ? Math.round((itemPerf.grossProfit / itemPerf.revenueGenerated) * 1000) / 10 
+          : 0;
+        itemPerf.cashInHand += lineCashInHand;
+        itemPerf.receivables += lineReceivable;
+        itemPerf.avgSellingPrice = itemPerf.quantitySold > 0 
+          ? Math.round((itemPerf.revenueGenerated / itemPerf.quantitySold) * 10) / 10 
+          : itemPerf.avgSellingPrice;
+      }
+    }
+
+    // Available liquid cash across physical till and bank accounts
+    const totalLiquidCash = Math.max(0, cashMetrics.allTimeCashInHand);
+    const disbursableCashPool = Math.round(totalLiquidCash * (paybackBufferPercent / 100));
+
+    // Convert map to final intelligence list and compute smart recommendations
+    const rawList = Array.from(vendorMap.values());
+    if (unassigned.revenueGenerated > 0 || unassigned.itemsSold > 0) {
+      rawList.push(unassigned);
+    }
+
+    // Filter suppliers that have either sales activity or non-zero payable
+    const relevantSuppliers = rawList.filter(v => v.revenueGenerated > 0 || v.itemsSold > 0 || v.currentPayable !== 0);
+
+    const supplierList: SupplierFinancialIntelligence[] = relevantSuppliers.map(v => {
+      const grossProfit = v.revenueGenerated - v.cogs;
+      const grossMarginPercent = v.revenueGenerated > 0 
+        ? Math.round((grossProfit / v.revenueGenerated) * 1000) / 10 
+        : 0;
+
+      const itemsList = Array.from(v.itemsMap.values()).sort((a, b) => b.revenueGenerated - a.revenueGenerated);
+
+      let recommendedPayback = 0;
+      let advisoryStatus: 'full_settlement' | 'partial_advised' | 'no_due' | 'advance' | 'cash_constrained' = 'no_due';
+      let advisoryNote = '';
+
+      if (v.id === 'unassigned') {
+        advisoryStatus = 'no_due';
+        advisoryNote = 'Direct / non-vendor inventory. ₨ 0 payable.';
+      } else if (v.currentPayable < 0) {
+        advisoryStatus = 'advance';
+        advisoryNote = `Advance balance of ${formatPKR(Math.abs(v.currentPayable))} with supplier. No payback due.`;
+      } else if (v.currentPayable === 0) {
+        advisoryStatus = 'no_due';
+        advisoryNote = 'All supplier bills are fully settled (₨ 0 owed).';
+      } else {
+        // currentPayable > 0
+        if (totalLiquidCash <= 0) {
+          recommendedPayback = 0;
+          advisoryStatus = 'cash_constrained';
+          advisoryNote = 'Liquidity Warning: Total business cash in hand is ₨ 0 or negative. Hold vendor paybacks until customer debt recovers.';
+        } else {
+          // If items sold realized enough cash to clear or exceed payable
+          if (v.cashInHand >= v.currentPayable) {
+            recommendedPayback = Math.min(v.currentPayable, disbursableCashPool);
+            if (disbursableCashPool >= v.currentPayable) {
+              advisoryStatus = 'full_settlement';
+              advisoryNote = `100% Safe Settlement: Item sales realized ${formatPKR(v.cashInHand)} cash in hand, fully covering the ${formatPKR(v.currentPayable)} payable. Ready to settle in full.`;
+            } else {
+              advisoryStatus = 'partial_advised';
+              advisoryNote = `Item sales earned ${formatPKR(v.cashInHand)} cash, but business cash reserve limit of ${formatPKR(disbursableCashPool)} caps disbursement to maintain operating cushion.`;
+            }
+          } else if (v.cashInHand > 0) {
+            // Partial cash realized from item sales
+            const basePayout = Math.min(v.currentPayable, v.cashInHand);
+            // Can we allocate up to basePayout or proportional share of pool?
+            recommendedPayback = Math.min(v.currentPayable, disbursableCashPool, Math.max(basePayout, Math.round(v.currentPayable * 0.4)));
+            advisoryStatus = 'partial_advised';
+            advisoryNote = `Advised Payback: ${formatPKR(recommendedPayback)}. Disburses ${formatPKR(v.cashInHand)} cash collected from item sales${v.receivables > 0 ? ` (${formatPKR(v.receivables)} remains pending customer credit)` : ''}.`;
+          } else {
+            // v.cashInHand === 0
+            if (v.revenueGenerated > 0) {
+              recommendedPayback = Math.min(v.currentPayable, disbursableCashPool);
+              advisoryStatus = 'partial_advised';
+              advisoryNote = `Items generated ${formatPKR(v.revenueGenerated)} revenue but 100% is pending customer credit. Pay up to ${formatPKR(recommendedPayback)} from business cash reserve if payment is due.`;
+            } else {
+              recommendedPayback = Math.min(v.currentPayable, disbursableCashPool);
+              advisoryStatus = 'partial_advised';
+              advisoryNote = `No items sold this period. Outstanding payable is ${formatPKR(v.currentPayable)}. Up to ${formatPKR(recommendedPayback)} can be disbursed from cash reserve.`;
+            }
+          }
+        }
+      }
+
+      const paybackCoverageRatio = v.currentPayable > 0 
+        ? Math.min(100, Math.round((recommendedPayback / v.currentPayable) * 100)) 
+        : 100;
+
+      return {
+        id: v.id,
+        name: v.name,
+        phone: v.phone,
+        contactPerson: v.contactPerson,
+        itemsSold: v.itemsSold,
+        distinctProductsCount: itemsList.length,
+        revenueGenerated: v.revenueGenerated,
+        cogs: v.cogs,
+        grossProfit,
+        grossMarginPercent,
+        cashInHand: v.cashInHand,
+        receivables: v.receivables,
+        currentPayable: v.currentPayable,
+        recommendedPayback,
+        paybackCoverageRatio,
+        advisoryStatus,
+        advisoryNote,
+        itemsList,
+      };
+    });
+
+    // Summary totals
+    const totalSupplierPayables = supplierList.reduce((acc, s) => s.currentPayable > 0 ? acc + s.currentPayable : acc, 0);
+    const totalSupplierRevenue = supplierList.reduce((acc, s) => acc + s.revenueGenerated, 0);
+    const totalSupplierCogs = supplierList.reduce((acc, s) => acc + s.cogs, 0);
+    const totalSupplierProfit = totalSupplierRevenue - totalSupplierCogs;
+    const totalSupplierCashInHand = supplierList.reduce((acc, s) => acc + s.cashInHand, 0);
+    const totalSupplierReceivables = supplierList.reduce((acc, s) => acc + s.receivables, 0);
+    const totalRecommendedPayback = supplierList.reduce((acc, s) => acc + s.recommendedPayback, 0);
+
+    return {
+      supplierList,
+      totalSupplierPayables,
+      totalSupplierRevenue,
+      totalSupplierCogs,
+      totalSupplierProfit,
+      totalSupplierCashInHand,
+      totalSupplierReceivables,
+      totalRecommendedPayback,
+      disbursableCashPool,
+      totalLiquidCash,
+    };
+  }, [sales, purchases, vendorLedger, vendorReturns, products, vendors, dateBoundaries, cashMetrics, paybackBufferPercent]);
+
+  // Filtered and Sorted Suppliers for the UI
+  const filteredSuppliers = useMemo(() => {
+    let list = advancedBreakdown.supplierList;
+
+    if (supplierSearchQuery.trim()) {
+      const q = supplierSearchQuery.toLowerCase().trim();
+      list = list.filter(s => 
+        s.name.toLowerCase().includes(q) ||
+        (s.contactPerson && s.contactPerson.toLowerCase().includes(q)) ||
+        (s.phone && s.phone.toLowerCase().includes(q)) ||
+        s.itemsList.some(it => 
+          it.productName.toLowerCase().includes(q) ||
+          it.internalId.toLowerCase().includes(q) ||
+          it.brandName.toLowerCase().includes(q) ||
+          it.typeName.toLowerCase().includes(q)
+        )
+      );
+    }
+
+    if (supplierFilterType === 'with_payables') {
+      list = list.filter(s => s.currentPayable > 0);
+    } else if (supplierFilterType === 'with_sales') {
+      list = list.filter(s => s.revenueGenerated > 0 || s.itemsSold > 0);
+    } else if (supplierFilterType === 'settled') {
+      list = list.filter(s => s.currentPayable <= 0);
+    }
+
+    return [...list].sort((a, b) => {
+      if (supplierSortBy === 'payable') return b.currentPayable - a.currentPayable;
+      if (supplierSortBy === 'revenue') return b.revenueGenerated - a.revenueGenerated;
+      if (supplierSortBy === 'profit') return b.grossProfit - a.grossProfit;
+      if (supplierSortBy === 'cashInHand') return b.cashInHand - a.cashInHand;
+      if (supplierSortBy === 'recommended') return b.recommendedPayback - a.recommendedPayback;
+      return 0;
+    });
+  }, [advancedBreakdown.supplierList, supplierSearchQuery, supplierFilterType, supplierSortBy]);
+
+  // Helpers for expandable supplier items
+  const toggleExpandSupplier = (vendorId: string) => {
+    setExpandedSupplierIds(prev => {
+      const next = new Set(prev);
+      if (next.has(vendorId)) {
+        next.delete(vendorId);
+      } else {
+        next.add(vendorId);
+      }
+      return next;
+    });
+  };
+
+  const expandAllSuppliers = () => {
+    setExpandedSupplierIds(new Set(advancedBreakdown.supplierList.map(s => s.id)));
+  };
+
+  const collapseAllSuppliers = () => {
+    setExpandedSupplierIds(new Set());
+  };
 
   // Handle Expense Modal Actions
   const handleOpenAddExpense = () => {
@@ -2153,62 +2604,512 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
               </button>
             </div>
 
-            {/* Card 3: Supplier Payables & Revenue Distribution */}
-            <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-amber-400 flex items-center gap-2">
-                  <Building2 className="w-4 h-4" /> 3. Supplier Payables & Revenue Distribution (Item Sales vs Dues)
-                </h4>
-                <span className="text-[11px] text-slate-400">Shows revenue generated by each supplier's items alongside current supplier payables</span>
+            {/* Card 3: Supplier Payback Settlement Advisory & Per-Supplier Intelligence */}
+            <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-6 shadow-xl">
+              {/* Header & Working Capital Reserve Selector */}
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-800">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className="p-1.5 rounded-lg bg-amber-500/10 text-amber-400 border border-amber-500/20">
+                      <Building2 className="w-4 h-4" />
+                    </span>
+                    <h4 className="text-sm font-bold text-white tracking-wide">
+                      3. Supplier Payback Settlement Advisory & Per-Supplier Financial Intelligence
+                    </h4>
+                  </div>
+                  <p className="text-xs text-slate-400">
+                    Real-time item attribution: revenue generated, FIFO COGS, gross profit, and actual cash in hand with intelligent payback advisories per supplier.
+                  </p>
+                </div>
+
+                {/* Working Capital Reserve Buffer Selector */}
+                <div className="flex flex-wrap items-center gap-2 bg-slate-950/80 p-1.5 rounded-xl border border-slate-800 shrink-0">
+                  <span className="text-[11px] font-bold text-slate-400 px-2 flex items-center gap-1.5">
+                    <Wallet className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Payback Reserve Buffer:</span>
+                  </span>
+                  {[
+                    { label: '50% Conservative', val: 50, desc: 'Preserves 50% cash runway' },
+                    { label: '70% Balanced', val: 70, desc: 'Recommended operating balance' },
+                    { label: '100% Aggressive', val: 100, desc: 'Full liquid till clearance' },
+                  ].map((preset) => (
+                    <button
+                      key={preset.val}
+                      type="button"
+                      onClick={() => setPaybackBufferPercent(preset.val)}
+                      title={preset.desc}
+                      className={`px-2.5 py-1 text-xs rounded-lg font-bold transition-all cursor-pointer ${
+                        paybackBufferPercent === preset.val
+                          ? 'bg-amber-500 text-slate-950 shadow-sm'
+                          : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-800 text-slate-400 font-bold uppercase tracking-wider">
-                      <th className="py-2.5 px-3">Supplier / Vendor Name</th>
-                      <th className="py-2.5 px-3 text-center">Items Sold (Units)</th>
-                      <th className="py-2.5 px-3 text-right">Revenue Generated</th>
-                      <th className="py-2.5 px-3 text-right">Current Payable (Owed)</th>
-                      <th className="py-2.5 px-3 text-right">Recommended Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800/80 font-mono">
-                    {advancedBreakdown.supplierList.map((sup) => (
-                      <tr key={sup.id} className="hover:bg-slate-800/40 text-slate-200">
-                        <td className="py-3 px-3 font-sans font-bold text-white flex items-center gap-2">
-                          <span className="w-2 h-2 rounded-full bg-red-500 inline-block"></span>
-                          {sup.name}
-                        </td>
-                        <td className="py-3 px-3 text-center text-slate-300">{sup.itemsSold}</td>
-                        <td className="py-3 px-3 text-right text-emerald-400 font-bold">{formatPKR(sup.revenueGenerated)}</td>
-                        <td className="py-3 px-3 text-right text-amber-400 font-bold">{formatPKR(sup.currentPayable)}</td>
-                        <td className="py-3 px-3 text-right font-sans">
-                          {sup.currentPayable > 0 ? (
-                            <span className="inline-block px-2.5 py-1 bg-amber-500/20 text-amber-300 rounded-lg text-[10px] font-black">
-                              Payable: {formatPKR(sup.currentPayable)}
-                            </span>
-                          ) : sup.currentPayable < 0 ? (
-                            <span className="inline-block px-2.5 py-1 bg-emerald-500/20 text-emerald-300 rounded-lg text-[10px] font-black">
-                              Advance / Credit
-                            </span>
-                          ) : (
-                            <span className="inline-block px-2.5 py-1 bg-slate-800 text-slate-400 rounded-lg text-[10px] font-black">
-                              Settled
-                            </span>
+              {/* 4 Summary KPI Metric Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                {/* 1. Total Supplier Payables */}
+                <div className="bg-slate-950/70 border border-slate-800/80 rounded-xl p-3.5 space-y-1">
+                  <div className="flex items-center justify-between text-slate-400">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider">Total Supplier Payables</span>
+                    <span className="p-1 rounded-md bg-rose-500/10 text-rose-400">
+                      <Building2 className="w-3.5 h-3.5" />
+                    </span>
+                  </div>
+                  <div className="text-lg font-black text-rose-400 font-mono tabular-nums">
+                    {formatPKR(advancedBreakdown.totalSupplierPayables)}
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Outstanding balance owed across {advancedBreakdown.supplierList.filter(s => s.currentPayable > 0).length} suppliers
+                  </div>
+                </div>
+
+                {/* 2. Realized Cash in Hand from Items */}
+                <div className="bg-slate-950/70 border border-slate-800/80 rounded-xl p-3.5 space-y-1">
+                  <div className="flex items-center justify-between text-slate-400">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider">Cash Realized from Items</span>
+                    <span className="p-1 rounded-md bg-emerald-500/10 text-emerald-400">
+                      <Banknote className="w-3.5 h-3.5" />
+                    </span>
+                  </div>
+                  <div className="text-lg font-black text-emerald-400 font-mono tabular-nums">
+                    {formatPKR(advancedBreakdown.totalSupplierCashInHand)}
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Actual collected cash in hand ({formatPKR(advancedBreakdown.totalSupplierReceivables)} in credit)
+                  </div>
+                </div>
+
+                {/* 3. Safe Payback Reserve Pool */}
+                <div className="bg-slate-950/70 border border-slate-800/80 rounded-xl p-3.5 space-y-1">
+                  <div className="flex items-center justify-between text-slate-400">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider">Disbursable Cash Pool</span>
+                    <span className="p-1 rounded-md bg-blue-500/10 text-blue-400">
+                      <Wallet className="w-3.5 h-3.5" />
+                    </span>
+                  </div>
+                  <div className="text-lg font-black text-blue-400 font-mono tabular-nums">
+                    {formatPKR(advancedBreakdown.disbursableCashPool)}
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Safe allocation ({paybackBufferPercent}% of {formatPKR(advancedBreakdown.totalLiquidCash)} total cash)
+                  </div>
+                </div>
+
+                {/* 4. Total Recommended Payback */}
+                <div className="bg-slate-950/70 border border-slate-800/80 rounded-xl p-3.5 space-y-1">
+                  <div className="flex items-center justify-between text-slate-400">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider">Recommended Payback</span>
+                    <span className="p-1 rounded-md bg-purple-500/10 text-purple-400">
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                    </span>
+                  </div>
+                  <div className="text-lg font-black text-purple-400 font-mono tabular-nums">
+                    {formatPKR(advancedBreakdown.totalRecommendedPayback)}
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    {advancedBreakdown.totalSupplierPayables > 0
+                      ? `${Math.min(100, Math.round((advancedBreakdown.totalRecommendedPayback / advancedBreakdown.totalSupplierPayables) * 100))}% of supplier dues safe to disburse`
+                      : 'All supplier accounts cleared'}
+                  </div>
+                </div>
+              </div>
+
+              {/* Search, Filter & Bulk Controls Toolbar */}
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-2">
+                {/* Search Bar */}
+                <div className="relative flex-1 min-w-[220px]">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={supplierSearchQuery}
+                    onChange={(e) => setSupplierSearchQuery(e.target.value)}
+                    placeholder="Search supplier, item/part code, or brand..."
+                    className="w-full pl-9 pr-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500 transition-colors"
+                  />
+                  {supplierSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSupplierSearchQuery('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Filter Pills */}
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0">
+                  {[
+                    { id: 'all', label: `All (${advancedBreakdown.supplierList.length})` },
+                    { id: 'with_payables', label: `Payables Due (${advancedBreakdown.supplierList.filter(s => s.currentPayable > 0).length})` },
+                    { id: 'with_sales', label: `Items Sold (${advancedBreakdown.supplierList.filter(s => s.revenueGenerated > 0 || s.itemsSold > 0).length})` },
+                    { id: 'settled', label: `Settled (${advancedBreakdown.supplierList.filter(s => s.currentPayable <= 0).length})` },
+                  ].map((flt) => (
+                    <button
+                      key={flt.id}
+                      type="button"
+                      onClick={() => setSupplierFilterType(flt.id as any)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                        supplierFilterType === flt.id
+                          ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30 font-bold'
+                          : 'bg-slate-950/60 text-slate-400 hover:text-slate-200 border border-slate-800'
+                      }`}
+                    >
+                      {flt.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Sort Selector & Expand All */}
+                <div className="flex items-center gap-2 shrink-0">
+                  <select
+                    value={supplierSortBy}
+                    onChange={(e) => setSupplierSortBy(e.target.value as any)}
+                    className="bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-1.5 text-xs text-slate-300 focus:outline-none focus:border-amber-500 cursor-pointer"
+                  >
+                    <option value="payable">Sort: Highest Payable</option>
+                    <option value="revenue">Sort: Highest Revenue</option>
+                    <option value="profit">Sort: Highest Profit</option>
+                    <option value="cashInHand">Sort: Most Cash in Hand</option>
+                    <option value="recommended">Sort: Advised Payback</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={expandedSupplierIds.size === advancedBreakdown.supplierList.length ? collapseAllSuppliers : expandAllSuppliers}
+                    className="px-2.5 py-1.5 bg-slate-950 border border-slate-800 hover:bg-slate-800 text-slate-300 rounded-xl text-xs font-medium transition-colors cursor-pointer"
+                  >
+                    {expandedSupplierIds.size === advancedBreakdown.supplierList.length ? 'Collapse All' : 'Expand All'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Per-Supplier Intelligence Cards */}
+              <div className="space-y-4">
+                {filteredSuppliers.map((sup) => {
+                  const isExpanded = expandedSupplierIds.has(sup.id);
+
+                  return (
+                    <div
+                      key={sup.id}
+                      className="bg-slate-950/80 border border-slate-800/90 rounded-2xl overflow-hidden hover:border-slate-700/80 transition-all duration-150"
+                    >
+                      {/* Top Supplier Card Header */}
+                      <div className="p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-800/60 bg-gradient-to-r from-slate-900/60 to-transparent">
+                        <div className="flex items-start gap-3">
+                          <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-400 flex items-center justify-center font-black text-sm shrink-0">
+                            {sup.name.slice(0, 2).toUpperCase()}
+                          </div>
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h5 className="font-bold text-white text-sm sm:text-base tracking-tight">
+                                {sup.name}
+                              </h5>
+                              {sup.id === 'unassigned' && (
+                                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-400">
+                                  Direct Stock
+                                </span>
+                              )}
+                              {sup.currentPayable > 0 ? (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-500/15 text-rose-400 border border-rose-500/30">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-rose-500"></span>
+                                  Payable: {formatPKR(sup.currentPayable)}
+                                </span>
+                              ) : sup.currentPayable < 0 ? (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+                                  Advance: {formatPKR(Math.abs(sup.currentPayable))}
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-slate-800 text-slate-400 border border-slate-700">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-slate-500"></span>
+                                  Fully Settled (₨ 0 Due)
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400 mt-1">
+                              {sup.contactPerson && <span>Contact: {sup.contactPerson}</span>}
+                              {sup.phone && <span>Phone: {sup.phone}</span>}
+                              <span className="text-slate-500">•</span>
+                              <span className="text-slate-300 font-medium">
+                                {sup.distinctProductsCount} distinct products sold ({sup.itemsSold} total units)
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Top Action Quick Buttons */}
+                        <div className="flex items-center gap-2 self-start md:self-auto shrink-0">
+                          {sup.currentPayable > 0 && onOpenCashModal && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenCashModal(sup.id, null, undefined, 'cash_sent')}
+                              className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-xl flex items-center gap-1.5 shadow-md transition-all cursor-pointer"
+                            >
+                              <Banknote className="w-3.5 h-3.5" />
+                              <span>Settle / Pay</span>
+                            </button>
                           )}
-                        </td>
-                      </tr>
-                    ))}
-                    {advancedBreakdown.supplierList.length === 0 && (
-                      <tr>
-                        <td colSpan={5} className="py-6 text-center text-slate-500 font-sans">
-                          No supplier sales or payable distributions recorded in this period.
-                        </td>
-                      </tr>
+                          {sup.id !== 'unassigned' && (
+                            <button
+                              type="button"
+                              onClick={() => onGoToView('vendor_ledger')}
+                              className="px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700/80 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                            >
+                              <BookOpen className="w-3.5 h-3.5 text-slate-400" />
+                              <span>Ledger</span>
+                            </button>
+                          )}
+                          {sup.itemsList.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => toggleExpandSupplier(sup.id)}
+                              className="px-2.5 py-1.5 bg-slate-800/80 hover:bg-slate-700/80 text-white rounded-xl text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer"
+                            >
+                              <span>{isExpanded ? 'Hide Items' : `View ${sup.itemsList.length} Items`}</span>
+                              {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* 5-Column Core Financial Intelligence Strip */}
+                      <div className="p-4 sm:p-5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4 bg-slate-950/40">
+                        {/* 1. Revenue Generated */}
+                        <div className="space-y-1">
+                          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 block">
+                            Revenue Generated
+                          </span>
+                          <div className="text-base sm:text-lg font-black text-emerald-400 font-mono tabular-nums">
+                            {formatPKR(sup.revenueGenerated)}
+                          </div>
+                          <span className="text-[11px] text-slate-400 block">
+                            {sup.itemsSold} units sold
+                          </span>
+                        </div>
+
+                        {/* 2. COGS */}
+                        <div className="space-y-1">
+                          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 block">
+                            COGS (Cost of Goods)
+                          </span>
+                          <div className="text-base sm:text-lg font-black text-amber-400 font-mono tabular-nums">
+                            {formatPKR(sup.cogs)}
+                          </div>
+                          <span className="text-[11px] text-slate-400 block">
+                            FIFO purchase cost
+                          </span>
+                        </div>
+
+                        {/* 3. Gross Profit & Margin */}
+                        <div className="space-y-1">
+                          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 block">
+                            Gross Profit (Margin)
+                          </span>
+                          <div className="text-base sm:text-lg font-black text-blue-400 font-mono tabular-nums">
+                            {formatPKR(sup.grossProfit)}
+                          </div>
+                          <span className="text-[11px] text-slate-400 block font-mono">
+                            {sup.grossMarginPercent.toFixed(1)}% gross margin
+                          </span>
+                        </div>
+
+                        {/* 4. Amount of it is in Hand (Realized Cash) */}
+                        <div className="space-y-1">
+                          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 block">
+                            Amount in Hand (Cash)
+                          </span>
+                          <div className="text-base sm:text-lg font-black text-emerald-300 font-mono tabular-nums">
+                            {formatPKR(sup.cashInHand)}
+                          </div>
+                          <span className="text-[11px] text-slate-400 block">
+                            {sup.receivables > 0 ? `${formatPKR(sup.receivables)} in customer credit` : '100% realized at till'}
+                          </span>
+                        </div>
+
+                        {/* 5. Recommended Payback */}
+                        <div className="col-span-2 sm:col-span-1 space-y-1 bg-purple-500/10 border border-purple-500/20 rounded-xl p-2.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-bold uppercase tracking-wider text-purple-300">
+                              Advised Payback
+                            </span>
+                            <ShieldCheck className="w-3.5 h-3.5 text-purple-400" />
+                          </div>
+                          <div className="text-base sm:text-lg font-black text-purple-300 font-mono tabular-nums">
+                            {formatPKR(sup.recommendedPayback)}
+                          </div>
+                          <span className="text-[10px] text-purple-200/70 block">
+                            {sup.currentPayable > 0
+                              ? `${sup.paybackCoverageRatio}% of ${formatPKR(sup.currentPayable)} payable`
+                              : 'No outstanding dues'}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Advisory Guidance Callout Box */}
+                      <div className="px-4 sm:px-5 py-3 border-t border-slate-800/80 bg-slate-900/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                        <div className="flex items-start sm:items-center gap-2 text-slate-300">
+                          {sup.advisoryStatus === 'full_settlement' ? (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5 sm:mt-0" />
+                          ) : sup.advisoryStatus === 'cash_constrained' ? (
+                            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5 sm:mt-0" />
+                          ) : sup.advisoryStatus === 'partial_advised' ? (
+                            <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+                          ) : (
+                            <ShieldCheck className="w-4 h-4 text-blue-400 shrink-0 mt-0.5 sm:mt-0" />
+                          )}
+                          <span className="leading-relaxed">
+                            <strong className="text-white">System Advisory: </strong>
+                            {sup.advisoryNote}
+                          </span>
+                        </div>
+
+                        {sup.currentPayable > 0 && (
+                          <div className="shrink-0 flex items-center gap-2">
+                            {sup.recommendedPayback > 0 && onOpenCashModal && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenCashModal(sup.id, null, undefined, 'cash_sent')}
+                                className="px-3 py-1 bg-purple-600 hover:bg-purple-500 text-white rounded-lg font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer shadow-sm"
+                              >
+                                <span>Pay Advised {formatPKR(sup.recommendedPayback)}</span>
+                                <ArrowRight className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Expandable Per-Item Profitability & Cash in Hand Breakdown */}
+                      {isExpanded && (
+                        <div className="border-t border-slate-800 p-4 sm:p-5 bg-slate-950/95 space-y-3">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <Package className="w-4 h-4 text-amber-400" />
+                              <h6 className="text-xs font-bold text-white uppercase tracking-wider">
+                                Items Sold from {sup.name} ({sup.itemsList.length} Products)
+                              </h6>
+                            </div>
+                            <span className="text-[11px] text-slate-400">
+                              Detailed FIFO cost, gross profit, and cash realized in hand per product
+                            </span>
+                          </div>
+
+                          <div className="overflow-x-auto rounded-xl border border-slate-800">
+                            <table className="w-full text-left text-xs">
+                              <thead>
+                                <tr className="border-b border-slate-800 bg-slate-900/80 text-slate-400 font-bold uppercase tracking-wider text-[11px]">
+                                  <th className="py-2.5 px-3">Item / Filter Code</th>
+                                  <th className="py-2.5 px-3">Category & Brand</th>
+                                  <th className="py-2.5 px-3 text-center">Qty Sold</th>
+                                  <th className="py-2.5 px-3 text-right">Avg Price</th>
+                                  <th className="py-2.5 px-3 text-right">Unit FIFO Cost</th>
+                                  <th className="py-2.5 px-3 text-right text-amber-400">COGS</th>
+                                  <th className="py-2.5 px-3 text-right text-emerald-400">Revenue</th>
+                                  <th className="py-2.5 px-3 text-right text-blue-400">Gross Profit (Margin)</th>
+                                  <th className="py-2.5 px-3 text-right text-emerald-300">Amount in Hand</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-800/60 font-mono">
+                                {sup.itemsList.map((item) => (
+                                  <tr key={item.productId || item.internalId || item.productName} className="hover:bg-slate-900/40 text-slate-200">
+                                    <td className="py-2.5 px-3 font-sans">
+                                      <div className="font-bold text-white flex items-center gap-1.5">
+                                        <span>{item.productName}</span>
+                                      </div>
+                                      {item.internalId && (
+                                        <span className="text-[10px] font-mono text-slate-400">
+                                          {item.internalId}
+                                        </span>
+                                      )}
+                                    </td>
+                                    <td className="py-2.5 px-3 font-sans text-slate-400">
+                                      {item.brandName || '—'}{item.typeName ? ` • ${item.typeName}` : ''}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-center font-bold text-slate-200">
+                                      {item.quantitySold}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right text-slate-300">
+                                      {formatPKR(item.avgSellingPrice)}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right text-slate-400">
+                                      {formatPKR(item.unitCost)}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-bold text-amber-400">
+                                      {formatPKR(item.cogs)}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-bold text-emerald-400">
+                                      {formatPKR(item.revenueGenerated)}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right">
+                                      <div className="font-bold text-blue-400">{formatPKR(item.grossProfit)}</div>
+                                      <div className="text-[10px] text-slate-400">{item.grossMarginPercent.toFixed(1)}%</div>
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right">
+                                      <div className="font-bold text-emerald-300">{formatPKR(item.cashInHand)}</div>
+                                      {item.receivables > 0 && (
+                                        <div className="text-[10px] text-amber-400 font-sans">
+                                          +{formatPKR(item.receivables)} credit
+                                        </div>
+                                      )}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                              <tfoot className="bg-slate-900/90 border-t border-slate-700/80 font-mono font-bold text-white text-xs">
+                                <tr>
+                                  <td colSpan={2} className="py-2.5 px-3 font-sans uppercase tracking-wider text-slate-400">
+                                    Subtotal ({sup.name})
+                                  </td>
+                                  <td className="py-2.5 px-3 text-center text-white">{sup.itemsSold}</td>
+                                  <td colSpan={2} className="py-2.5 px-3 text-right text-slate-400">—</td>
+                                  <td className="py-2.5 px-3 text-right text-amber-400">{formatPKR(sup.cogs)}</td>
+                                  <td className="py-2.5 px-3 text-right text-emerald-400">{formatPKR(sup.revenueGenerated)}</td>
+                                  <td className="py-2.5 px-3 text-right text-blue-400">
+                                    <div>{formatPKR(sup.grossProfit)}</div>
+                                    <div className="text-[10px] text-slate-400 font-normal">{sup.grossMarginPercent.toFixed(1)}%</div>
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right text-emerald-300">
+                                    <div>{formatPKR(sup.cashInHand)}</div>
+                                    {sup.receivables > 0 && (
+                                      <div className="text-[10px] text-amber-400 font-sans font-normal">
+                                        +{formatPKR(sup.receivables)} credit
+                                      </div>
+                                    )}
+                                  </td>
+                                </tr>
+                              </tfoot>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {filteredSuppliers.length === 0 && (
+                  <div className="py-12 text-center text-slate-400 bg-slate-950/60 rounded-2xl border border-slate-800 space-y-2">
+                    <Building2 className="w-8 h-8 text-slate-600 mx-auto" />
+                    <p className="font-medium text-sm text-slate-300">No suppliers match your current filter or search</p>
+                    <p className="text-xs text-slate-500">
+                      Try clearing the search query or changing the filter pill to "All".
+                    </p>
+                    {supplierSearchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => { setSupplierSearchQuery(''); setSupplierFilterType('all'); }}
+                        className="mt-2 px-3 py-1 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-xs font-semibold cursor-pointer"
+                      >
+                        Reset Search & Filters
+                      </button>
                     )}
-                  </tbody>
-                </table>
+                  </div>
+                )}
               </div>
             </div>
           </div>

@@ -674,6 +674,18 @@ export async function executeSaleTransactionSupabase(
   demandId?: string | null
 ): Promise<{ success: boolean; saleId?: string; error?: string }> {
   const saleItems = items || sale.items || [];
+  const isCreditSale = 
+    sale.paymentType === 'credit' || 
+    sale.paymentStatus === 'credit' || 
+    (typeof sale.paymentMethod === 'string' && sale.paymentMethod.toLowerCase() === 'credit') ||
+    (Number(sale.balanceDue) >= Number(sale.totalAmount) && Number(sale.totalAmount) > 0 && (Number(sale.amountReceived) || 0) <= 0);
+
+  const effectivePaidAmount = isCreditSale ? 0 : (Number(sale.amountReceived) || 0);
+  const effectiveBalanceDue = isCreditSale ? (Number(sale.netAmount !== undefined ? sale.netAmount : sale.totalAmount) || 0) : (Number(sale.balanceDue) || 0);
+  const effectivePaymentType = isCreditSale ? 'credit' : (sale.paymentType || 'cash');
+  const effectivePaymentStatus = isCreditSale ? 'credit' : (sale.paymentStatus || 'completed');
+  const effectivePaymentMethod = isCreditSale ? 'Credit' : (sale.paymentMethod || sale.paymentType || 'cash');
+
   try {
     const { data, error } = await client.rpc('process_sale_transaction', {
       p_sale: {
@@ -684,9 +696,11 @@ export async function executeSaleTransactionSupabase(
         customerName: sale.customerName || 'Walk-in Customer',
         customerPhone: sale.customerPhone || null,
         totalAmount: sale.totalAmount,
-        paidAmount: sale.amountReceived,
-        paymentMethod: sale.paymentType || 'cash',
-        status: sale.paymentStatus || 'completed',
+        paidAmount: effectivePaidAmount,
+        paymentMethod: effectivePaymentMethod,
+        status: effectivePaymentStatus,
+        paymentType: effectivePaymentType,
+        paymentStatus: effectivePaymentStatus,
         notes: sale.notes || null,
         userId: null,
         userName: null,
@@ -727,11 +741,12 @@ export async function executeSaleTransactionSupabase(
       total_amount: Number(sale.totalAmount) || 0,
       total_cost: Number(sale.totalCost) || 0,
       total_profit: Number(sale.totalProfit) || 0,
-      amount_received: Number(sale.amountReceived) || 0,
-      change_given: Number(sale.changeGiven) || 0,
-      balance_due: Number(sale.balanceDue) || 0,
-      payment_type: sale.paymentType || 'cash',
-      payment_status: sale.paymentStatus || 'paid',
+      amount_received: effectivePaidAmount,
+      change_given: isCreditSale ? 0 : (Number(sale.changeGiven) || 0),
+      balance_due: effectiveBalanceDue,
+      payment_type: effectivePaymentType,
+      payment_status: effectivePaymentStatus,
+      payment_method: effectivePaymentMethod,
       notes: sale.notes || null,
       created_at: sale.createdAt || new Date().toISOString(),
       updated_at: new Date().toISOString(),
@@ -798,7 +813,7 @@ export async function executeSaleTransactionSupabase(
       const unpaid = Number(sale.balanceDue) || 0;
       if (unpaid > 0) {
         await client.from('customer_ledger').upsert({
-          id: `cleg-${Date.now()}-${sale.id}`,
+          id: `cleg-sale-${sale.id}`,
           customer_id: custId,
           customer_name: custName,
           date: sale.date || new Date().toISOString(),
@@ -814,10 +829,9 @@ export async function executeSaleTransactionSupabase(
         }, { onConflict: 'id' });
       }
 
-      const paid = Number(sale.amountReceived) || 0;
-      if (paid > 0) {
+      if (effectivePaidAmount > 0) {
         await client.from('customer_ledger').upsert({
-          id: `cleg-pay-${Date.now()}-${sale.id}`,
+          id: `cleg-pay-${sale.id}`,
           customer_id: custId,
           customer_name: custName,
           date: sale.date || new Date().toISOString(),
@@ -827,11 +841,13 @@ export async function executeSaleTransactionSupabase(
           reference_id: sale.id,
           description: `Payment received for invoice ${sale.id}`,
           debit: 0,
-          credit: paid,
-          amount: paid,
-          payment_method: sale.paymentType || 'Cash',
+          credit: effectivePaidAmount,
+          amount: effectivePaidAmount,
+          payment_method: effectivePaymentMethod,
           created_at: new Date().toISOString(),
         }, { onConflict: 'id' });
+      } else {
+        await client.from('customer_ledger').delete().eq('id', `cleg-pay-${sale.id}`);
       }
     }
 
@@ -980,7 +996,7 @@ export async function executePurchaseTransactionSupabase(
       const unpaid = Number(purchase.balanceDue) || 0;
       if (unpaid > 0) {
         await client.from('vendor_ledger').upsert({
-          id: `vleg-${Date.now()}-${purchase.id}`,
+          id: `vleg-pur-${purchase.id}`,
           vendor_id: vId,
           vendor_name: purchase.vendorName,
           date: purchase.date || new Date().toISOString(),
@@ -998,19 +1014,19 @@ export async function executePurchaseTransactionSupabase(
       const paid = Number(purchase.amountPaid) || 0;
       if (paid > 0) {
         await client.from('vendor_ledger').upsert({
-          id: `vleg-pay-${Date.now()}-${purchase.id}`,
+          id: `CSH-PUR-${purchase.id}`,
           vendor_id: vId,
           vendor_name: purchase.vendorName,
           date: purchase.date || new Date().toISOString(),
           type: 'cash_sent',
-          entry_code: 'Cash Paid',
+          entry_code: 'Cash',
           bill_number: purchase.billNumber || purchase.id,
           reference_id: purchase.id,
-          description: `Cash payment made against bill ${purchase.billNumber || purchase.id}`,
+          description: `Cash payment made against bill #${purchase.billNumber || purchase.id}`,
           debit: paid,
           credit: 0,
           amount: paid,
-          payment_method: 'Cash',
+          payment_method: purchase.paymentMethod || 'Cash',
         }, { onConflict: 'id' });
       }
     }
@@ -1388,6 +1404,228 @@ export async function deleteExpenseFromSupabase(
   } catch (err: unknown) {
     const errorMsg = getErrorMessage(err);
     console.warn('Exception deleting expense from Supabase:', errorMsg);
+    return { success: false, error: errorMsg };
+  }
+}
+
+/**
+ * Deletes a Purchase record from Supabase backend, rolls back product stock in inventory_products,
+ * deletes associated vendor ledger entries, inserts rollback stock logs, and recalculates vendor balance.
+ */
+export async function deletePurchaseFromSupabase(
+  client: SupabaseClient,
+  purchaseId: string,
+  purchaseToDelete?: Purchase,
+  updatedProducts?: Product[],
+  updatedVendors?: Vendor[],
+  _updatedLedgerEntries?: VendorLedgerEntry[]
+): Promise<{ success: boolean; error?: string }> {
+  if (!client || !purchaseId) {
+    return { success: false, error: 'Missing Supabase client or purchase ID' };
+  }
+  try {
+    // 1. Delete purchase record from purchases table
+    const { error: purErr } = await client
+      .from('purchases')
+      .delete()
+      .eq('id', purchaseId);
+
+    if (purErr) {
+      console.warn('Error deleting purchase from Supabase:', purErr);
+    }
+
+    // 2. Delete all linked vendor ledger entries
+    const purBillNum = purchaseToDelete?.billNumber?.trim();
+    const vId = purchaseToDelete?.vendorId;
+
+    await client.from('vendor_ledger').delete().eq('reference_id', purchaseId);
+    await client.from('vendor_ledger').delete().in('id', [purchaseId, `CSH-PUR-${purchaseId}`, `vleg-pur-${purchaseId}`]);
+    if (purBillNum && vId) {
+      await client.from('vendor_ledger').delete().eq('vendor_id', vId).eq('bill_number', purBillNum);
+    }
+
+    // 3. Roll back product stock & insert rollback stock logs
+    if (purchaseToDelete?.items && purchaseToDelete.items.length > 0) {
+      for (const it of purchaseToDelete.items) {
+        if (!it.productId) continue;
+        const matchedProd = updatedProducts?.find(p => p.id === it.productId);
+        if (matchedProd) {
+          await client.from('inventory_products').update({
+            stock_quantity: matchedProd.stockQuantity,
+            cost_price: matchedProd.costPrice,
+            updated_at: new Date().toISOString(),
+          }).eq('id', it.productId);
+        } else {
+          const { data: prodData } = await client
+            .from('inventory_products')
+            .select('stock_quantity')
+            .eq('id', it.productId)
+            .maybeSingle();
+          if (prodData) {
+            const curStock = Number(prodData.stock_quantity) || 0;
+            const newStock = Math.max(0, curStock - (Number(it.quantity) || 0));
+            await client.from('inventory_products').update({
+              stock_quantity: newStock,
+              updated_at: new Date().toISOString(),
+            }).eq('id', it.productId);
+          }
+        }
+
+        const logId = `log-del-pur-${Date.now()}-${it.productId}`;
+        await client.from('stock_logs').insert({
+          id: logId,
+          product_id: it.productId,
+          product_name: it.productName || 'Product',
+          change: -(Number(it.quantity) || 0),
+          previous_stock: 0,
+          new_stock: 0,
+          quantity_change: -(Number(it.quantity) || 0),
+          new_quantity: 0,
+          type: 'adjustment',
+          reason: 'Adjustment',
+          movement_type: 'delete_rollback',
+          reference_id: purchaseId,
+          entity_name: purchaseToDelete?.vendorName || 'Vendor',
+          unit_rate: Number(it.unitPrice) || 0,
+          total_movement_value: Math.round((Number(it.quantity) || 0) * (Number(it.unitPrice) || 0)),
+          timestamp: new Date().toISOString(),
+          created_at: new Date().toISOString(),
+        });
+      }
+    }
+
+    // 4. Update vendor balance and total purchases in vendors table
+    if (vId) {
+      const updatedVendor = updatedVendors?.find(v => v.id === vId);
+      if (updatedVendor) {
+        await client.from('vendors').update({
+          current_balance: Number(updatedVendor.currentBalance) || 0,
+          total_purchases: Number(updatedVendor.totalPurchases) || 0,
+          updated_at: new Date().toISOString(),
+        }).eq('id', vId);
+      }
+    }
+
+    return { success: true };
+  } catch (err: unknown) {
+    const errorMsg = getErrorMessage(err);
+    console.warn('Exception deleting purchase from Supabase:', errorMsg);
+    return { success: false, error: errorMsg };
+  }
+}
+
+/**
+ * Deletes a Purchase Order from Supabase backend, removes any linked purchase/ledger entries,
+ * rolls back stock if received, and updates vendor balances.
+ */
+export async function deletePurchaseOrderFromSupabase(
+  client: SupabaseClient,
+  poId: string,
+  poToDelete?: PurchaseOrder,
+  updatedProducts?: Product[],
+  updatedVendors?: Vendor[],
+  _updatedLedgerEntries?: VendorLedgerEntry[]
+): Promise<{ success: boolean; error?: string }> {
+  if (!client || !poId) {
+    return { success: false, error: 'Missing Supabase client or PO ID' };
+  }
+  try {
+    // 1. Delete PO record
+    const { error: poErr } = await client
+      .from('purchase_orders')
+      .delete()
+      .eq('id', poId);
+
+    if (poErr) {
+      console.warn('Error deleting purchase order from Supabase:', poErr);
+    }
+
+    // 2. Delete linked Purchase if any was generated from this PO
+    await client
+      .from('purchases')
+      .delete()
+      .or(`po_id.eq.${poId},id.eq.PUR-${poId},id.eq.${poId}`);
+
+    // 3. Delete linked vendor ledger entries
+    const poNum = poToDelete?.poNumber?.trim();
+    const vId = poToDelete?.vendorId;
+    await client
+      .from('vendor_ledger')
+      .delete()
+      .or(`reference_id.eq.${poId},reference_id.eq.PUR-${poId},id.eq.PUR-${poId},id.eq.CSH-PO-${poId},id.eq.CSH-PUR-${poId}`);
+
+    if (poNum && vId) {
+      await client.from('vendor_ledger').delete().eq('vendor_id', vId).eq('bill_number', poNum);
+    }
+
+    // 4. Rollback stock if stock was received
+    if (poToDelete?.isStockReceived && poToDelete.items && poToDelete.items.length > 0) {
+      for (const it of poToDelete.items) {
+        if (!it.productId) continue;
+        const recQty = Number(it.receivedQuantity) || 0;
+        if (recQty <= 0) continue;
+
+        const matchedProd = updatedProducts?.find(p => p.id === it.productId);
+        if (matchedProd) {
+          await client.from('inventory_products').update({
+            stock_quantity: matchedProd.stockQuantity,
+            updated_at: new Date().toISOString(),
+          }).eq('id', it.productId);
+        } else {
+          const { data: prodData } = await client
+            .from('inventory_products')
+            .select('stock_quantity')
+            .eq('id', it.productId)
+            .maybeSingle();
+          if (prodData) {
+            const curStock = Number(prodData.stock_quantity) || 0;
+            const newStock = Math.max(0, curStock - recQty);
+            await client.from('inventory_products').update({
+              stock_quantity: newStock,
+              updated_at: new Date().toISOString(),
+            }).eq('id', it.productId);
+          }
+        }
+
+        const logId = `log-del-po-${Date.now()}-${it.productId}`;
+        await client.from('stock_logs').insert({
+          id: logId,
+          product_id: it.productId,
+          product_name: it.productName || 'Product',
+          change: -recQty,
+          previous_stock: 0,
+          new_stock: 0,
+          quantity_change: -recQty,
+          new_quantity: 0,
+          type: 'adjustment',
+          reason: 'Adjustment',
+          movement_type: 'delete_rollback',
+          reference_id: poId,
+          entity_name: poToDelete?.vendorName || 'Vendor',
+          unit_rate: Number(it.landedUnitCost || it.actualUnitPrice || it.estimatedUnitPrice || 0),
+          total_movement_value: Math.round(recQty * Number(it.landedUnitCost || it.actualUnitPrice || it.estimatedUnitPrice || 0)),
+          timestamp: new Date().toISOString(),
+          created_at: new Date().toISOString(),
+        });
+      }
+    }
+
+    // 5. Update vendor balance & total purchases in vendors table
+    if (vId) {
+      const updatedVendor = updatedVendors?.find(v => v.id === vId);
+      if (updatedVendor) {
+        await client.from('vendors').update({
+          current_balance: Number(updatedVendor.currentBalance) || 0,
+          total_purchases: Number(updatedVendor.totalPurchases) || 0,
+          updated_at: new Date().toISOString(),
+        }).eq('id', vId);
+      }
+    }
+
+    return { success: true };
+  } catch (err: unknown) {
+    const errorMsg = getErrorMessage(err);
+    console.warn('Exception deleting purchase order from Supabase:', errorMsg);
     return { success: false, error: errorMsg };
   }
 }
@@ -2551,7 +2789,11 @@ BEGIN
   END IF;
 
   v_total_amount := COALESCE((p_sale->>'totalAmount')::numeric, (p_sale->>'total_amount')::numeric, 0);
-  v_paid_amount := COALESCE((p_sale->>'paidAmount')::numeric, (p_sale->>'paid_amount')::numeric, 0);
+  IF (COALESCE(p_sale->>'paymentType', p_sale->>'payment_type') = 'credit' OR COALESCE(p_sale->>'paymentStatus', p_sale->>'payment_status') = 'credit' OR LOWER(COALESCE(p_sale->>'paymentMethod', p_sale->>'payment_method', '')) = 'credit') THEN
+    v_paid_amount := 0;
+  ELSE
+    v_paid_amount := COALESCE((p_sale->>'paidAmount')::numeric, (p_sale->>'paid_amount')::numeric, 0);
+  END IF;
   v_unpaid_amount := v_total_amount - v_paid_amount;
   v_cust_id := COALESCE(p_sale->>'customerId', p_sale->>'customer_id');
   v_cust_name := COALESCE(p_sale->>'customerName', p_sale->>'customer_name', 'Walk-in Customer');
@@ -2660,7 +2902,7 @@ BEGIN
         id, customer_id, customer_name, type, amount, debit, credit, balance,
         date, reference_id, reference_type, description, created_at
       ) VALUES (
-        'cleg-' || floor(extract(epoch from clock_timestamp())*1000)::text,
+        'cleg-sale-' || v_sale_id,
         v_cust_id,
         v_cust_name,
         'sale',
@@ -2673,7 +2915,10 @@ BEGIN
         'sale',
         'Sale invoice ' || COALESCE(p_sale->>'invoiceNumber', v_sale_id) || ' credit balance',
         clock_timestamp()
-      );
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        amount = EXCLUDED.amount,
+        debit = EXCLUDED.debit;
     END IF;
 
     IF v_paid_amount > 0 THEN
@@ -2681,7 +2926,7 @@ BEGIN
         id, customer_id, customer_name, type, amount, debit, credit, balance,
         date, reference_id, reference_type, description, created_at
       ) VALUES (
-        'cleg-pay-' || floor(extract(epoch from clock_timestamp())*1000)::text,
+        'cleg-pay-' || v_sale_id,
         v_cust_id,
         v_cust_name,
         'payment_received',
@@ -2694,7 +2939,12 @@ BEGIN
         'sale',
         'Payment received for invoice ' || COALESCE(p_sale->>'invoiceNumber', v_sale_id),
         clock_timestamp()
-      );
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        amount = EXCLUDED.amount,
+        credit = EXCLUDED.credit;
+    ELSE
+      DELETE FROM customer_ledger WHERE id = 'cleg-pay-' || v_sale_id;
     END IF;
   END IF;
 
@@ -2858,7 +3108,7 @@ BEGIN
         id, vendor_id, vendor_name, type, amount, credit, debit, balance,
         date, reference_id, reference_type, description, created_at
       ) VALUES (
-        'vleg-' || floor(extract(epoch from clock_timestamp())*1000)::text,
+        'vleg-pur-' || v_pur_id,
         v_vendor_id,
         v_vendor_name,
         'purchase',
@@ -2871,7 +3121,10 @@ BEGIN
         'purchase',
         'Purchase bill ' || COALESCE(p_purchase->>'billNumber', v_pur_id) || ' payable',
         clock_timestamp()
-      );
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        amount = EXCLUDED.amount,
+        credit = EXCLUDED.credit;
     END IF;
 
     IF v_paid_amount > 0 THEN
@@ -2879,7 +3132,7 @@ BEGIN
         id, vendor_id, vendor_name, type, amount, credit, debit, balance,
         date, reference_id, reference_type, description, created_at
       ) VALUES (
-        'vleg-pay-' || floor(extract(epoch from clock_timestamp())*1000)::text,
+        'CSH-PUR-' || v_pur_id,
         v_vendor_id,
         v_vendor_name,
         'cash_sent',
@@ -2892,7 +3145,10 @@ BEGIN
         'purchase',
         'Cash payment made against bill ' || COALESCE(p_purchase->>'billNumber', v_pur_id),
         clock_timestamp()
-      );
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        amount = EXCLUDED.amount,
+        debit = EXCLUDED.debit;
     END IF;
   END IF;
 
@@ -3525,7 +3781,11 @@ BEGIN
   END IF;
 
   v_total_amount := COALESCE((p_sale->>'totalAmount')::numeric, (p_sale->>'total_amount')::numeric, 0);
-  v_paid_amount := COALESCE((p_sale->>'paidAmount')::numeric, (p_sale->>'paid_amount')::numeric, 0);
+  IF (COALESCE(p_sale->>'paymentType', p_sale->>'payment_type') = 'credit' OR COALESCE(p_sale->>'paymentStatus', p_sale->>'payment_status') = 'credit' OR LOWER(COALESCE(p_sale->>'paymentMethod', p_sale->>'payment_method', '')) = 'credit') THEN
+    v_paid_amount := 0;
+  ELSE
+    v_paid_amount := COALESCE((p_sale->>'paidAmount')::numeric, (p_sale->>'paid_amount')::numeric, 0);
+  END IF;
   v_unpaid_amount := v_total_amount - v_paid_amount;
   v_cust_id := COALESCE(p_sale->>'customerId', p_sale->>'customer_id');
   v_cust_name := COALESCE(p_sale->>'customerName', p_sale->>'customer_name', 'Walk-in Customer');
@@ -3623,7 +3883,7 @@ BEGIN
         id, customer_id, customer_name, type, amount, debit, credit, balance,
         date, reference_id, reference_type, description, created_at
       ) VALUES (
-        'cleg-' || floor(extract(epoch from clock_timestamp())*1000)::text,
+        'cleg-sale-' || v_sale_id,
         v_cust_id,
         v_cust_name,
         'sale',
@@ -3636,7 +3896,10 @@ BEGIN
         'sale',
         'Sale invoice ' || COALESCE(p_sale->>'invoiceNumber', v_sale_id) || ' credit balance',
         clock_timestamp()
-      );
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        amount = EXCLUDED.amount,
+        debit = EXCLUDED.debit;
     END IF;
 
     IF v_paid_amount > 0 THEN
@@ -3644,7 +3907,7 @@ BEGIN
         id, customer_id, customer_name, type, amount, debit, credit, balance,
         date, reference_id, reference_type, description, created_at
       ) VALUES (
-        'cleg-pay-' || floor(extract(epoch from clock_timestamp())*1000)::text,
+        'cleg-pay-' || v_sale_id,
         v_cust_id,
         v_cust_name,
         'payment_received',
@@ -3657,7 +3920,12 @@ BEGIN
         'sale',
         'Payment received for invoice ' || COALESCE(p_sale->>'invoiceNumber', v_sale_id),
         clock_timestamp()
-      );
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        amount = EXCLUDED.amount,
+        credit = EXCLUDED.credit;
+    ELSE
+      DELETE FROM customer_ledger WHERE id = 'cleg-pay-' || v_sale_id;
     END IF;
   END IF;
 
@@ -3812,7 +4080,7 @@ BEGIN
         id, vendor_id, vendor_name, type, amount, credit, debit, balance,
         date, reference_id, reference_type, description, created_at
       ) VALUES (
-        'vleg-' || floor(extract(epoch from clock_timestamp())*1000)::text,
+        'vleg-pur-' || v_pur_id,
         v_vendor_id,
         v_vendor_name,
         'purchase',
@@ -3825,7 +4093,10 @@ BEGIN
         'purchase',
         'Purchase bill ' || COALESCE(p_purchase->>'billNumber', v_pur_id) || ' payable',
         clock_timestamp()
-      );
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        amount = EXCLUDED.amount,
+        credit = EXCLUDED.credit;
     END IF;
 
     IF v_paid_amount > 0 THEN
@@ -3833,7 +4104,7 @@ BEGIN
         id, vendor_id, vendor_name, type, amount, credit, debit, balance,
         date, reference_id, reference_type, description, created_at
       ) VALUES (
-        'vleg-pay-' || floor(extract(epoch from clock_timestamp())*1000)::text,
+        'CSH-PUR-' || v_pur_id,
         v_vendor_id,
         v_vendor_name,
         'cash_sent',
@@ -3846,7 +4117,10 @@ BEGIN
         'purchase',
         'Cash payment made against bill ' || COALESCE(p_purchase->>'billNumber', v_pur_id),
         clock_timestamp()
-      );
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        amount = EXCLUDED.amount,
+        debit = EXCLUDED.debit;
     END IF;
   END IF;
 

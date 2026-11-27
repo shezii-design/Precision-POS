@@ -140,7 +140,9 @@ import {
   deleteCustomerPaymentFromSupabase,
   deleteVendorPaymentFromSupabase,
   deleteExpenseFromSupabase,
-  syncExpensesToSupabase
+  syncExpensesToSupabase,
+  deletePurchaseFromSupabase,
+  deletePurchaseOrderFromSupabase
 } from './services/supabase';
 import { SectionErrorBoundary } from './components/ErrorBoundary';
 
@@ -806,6 +808,28 @@ export default function App() {
     setLedgerEntries(res.updatedLedgerEntries);
     setPurchases(res.updatedPurchases);
 
+    if (supabaseConfig.enabled && supabaseConfig.url && supabaseConfig.anonKey) {
+      const client = getSupabaseClient(supabaseConfig);
+      if (client) {
+        deletePurchaseOrderFromSupabase(client, poId, po, res.updatedProducts, res.updatedVendors, res.updatedLedgerEntries)
+          .then(delRes => {
+            if (delRes.success) {
+              console.info('Purchase order and related records successfully deleted from Supabase backend:', poId);
+              if (prevSyncState.current) {
+                prevSyncState.current.purchaseOrders = res.updatedPOs;
+                prevSyncState.current.purchases = res.updatedPurchases;
+                prevSyncState.current.products = res.updatedProducts;
+                prevSyncState.current.vendors = res.updatedVendors;
+                prevSyncState.current.vendorLedger = res.updatedLedgerEntries;
+              }
+            } else {
+              console.warn('Failed to delete purchase order from Supabase:', delRes.error);
+            }
+          })
+          .catch(err => console.warn('Network error deleting purchase order from Supabase:', err));
+      }
+    }
+
     showToast('Purchase Order Deleted', po.poNumber);
   };
 
@@ -1464,11 +1488,34 @@ export default function App() {
     if (!window.confirm('Are you sure you want to delete this purchase bill? Stock items will be subtracted back and ledger reversed.')) {
       return;
     }
+    const purchaseToDelete = purchases.find(p => p.id === purchaseId);
     const res = deletePurchaseAndUpdateAll(purchaseId, products, purchases, vendors, ledgerEntries);
     setProducts(res.updatedProducts);
     setPurchases(res.updatedPurchases);
     setVendors(res.updatedVendors);
     setLedgerEntries(res.updatedLedgerEntries);
+
+    if (supabaseConfig.enabled && supabaseConfig.url && supabaseConfig.anonKey) {
+      const client = getSupabaseClient(supabaseConfig);
+      if (client) {
+        deletePurchaseFromSupabase(client, purchaseId, purchaseToDelete, res.updatedProducts, res.updatedVendors, res.updatedLedgerEntries)
+          .then(delRes => {
+            if (delRes.success) {
+              console.info('Purchase bill and associated ledger deleted from Supabase backend:', purchaseId);
+              if (prevSyncState.current) {
+                prevSyncState.current.purchases = res.updatedPurchases;
+                prevSyncState.current.products = res.updatedProducts;
+                prevSyncState.current.vendors = res.updatedVendors;
+                prevSyncState.current.vendorLedger = res.updatedLedgerEntries;
+              }
+            } else {
+              console.warn('Failed to delete purchase from Supabase:', delRes.error);
+            }
+          })
+          .catch(err => console.warn('Network error deleting purchase from Supabase:', err));
+      }
+    }
+
     showToast('Purchase Deleted', 'Stock & Ledger rolled back');
   };
 
@@ -2661,6 +2708,7 @@ export default function App() {
               setActivePurchaseForInvoice(purchase);
               setShowPurchaseInvoiceModal(true);
             }}
+            onOpenCashModal={isActionAllowed(currentEmployee, 'canRecordVendorPayments') ? handleOpenCashModal : undefined}
           />
         ) : currentView === 'sales' ? (
           <SalesPage

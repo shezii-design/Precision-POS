@@ -276,6 +276,7 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
   // Discount & Payment
   const [discountType, setDiscountType] = useState<'amount' | 'percentage'>('amount');
   const [discountValue, setDiscountValue] = useState<number>(0);
+  const [paymentMode, setPaymentMode] = useState<'cash' | 'partial' | 'credit'>('cash');
   const [amountReceived, setAmountReceived] = useState<number | string>('');
   const [saleNotes, setSaleNotes] = useState<string>('');
 
@@ -371,13 +372,38 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
         setProductSearchTerm('');
         setDiscountType(editingSale.discountType || 'amount');
         setDiscountValue(editingSale.discountValue || editingSale.discountAmount || 0);
-        setAmountReceived(editingSale.amountReceived !== undefined ? editingSale.amountReceived : editingSale.totalAmount);
+
+        const isEditingCredit = 
+          editingSale.paymentType === 'credit' || 
+          editingSale.paymentStatus === 'credit' || 
+          (typeof editingSale.paymentMethod === 'string' && editingSale.paymentMethod.toLowerCase() === 'credit') ||
+          (Number(editingSale.balanceDue) >= Number(editingSale.totalAmount) && Number(editingSale.totalAmount) > 0 && (Number(editingSale.amountReceived) || 0) <= 0);
+
+        const isEditingPartial = !isEditingCredit && (
+          editingSale.paymentType === 'partial' || 
+          editingSale.paymentStatus === 'partial' || 
+          ((Number(editingSale.amountReceived) || 0) > 0 && (Number(editingSale.amountReceived) || 0) < Number(editingSale.totalAmount))
+        );
+
+        if (isEditingCredit) {
+          setPaymentMode('credit');
+          setAmountReceived(0);
+        } else if (isEditingPartial) {
+          setPaymentMode('partial');
+          setAmountReceived(editingSale.amountReceived || 0);
+        } else {
+          setPaymentMode('cash');
+          setAmountReceived(editingSale.amountReceived !== undefined ? editingSale.amountReceived : editingSale.totalAmount);
+        }
+
         setSaleNotes(editingSale.notes || '');
         setNamingChoice(editingSale.invoiceNamingPreference || 'product_name');
         setShowNamingPopup(false);
         setValidationError('');
       } else {
         // Standard New Sale Reset with possible initial items/customer presets
+        setPaymentMode('cash');
+        setAmountReceived('');
         setSaleDate(getTodayDateString());
         setSaleTime(getCurrentTimeString());
 
@@ -798,11 +824,30 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
   const totalAmount = discountDetails.totalAfterDiscount;
 
   const paymentBreakdown = useMemo(() => {
+    if (paymentMode === 'credit') {
+      return {
+        numericReceived: 0,
+        balanceDue: totalAmount,
+        changeGiven: 0,
+        paymentType: 'credit' as const,
+        paymentStatus: 'credit' as const,
+      };
+    }
     const rawInput = (amountReceived === '' || amountReceived === undefined || amountReceived === null)
-      ? totalAmount
+      ? (paymentMode === 'partial' ? 0 : totalAmount)
       : amountReceived;
-    return calculatePaymentBreakdown(totalAmount, rawInput);
-  }, [amountReceived, totalAmount]);
+    const res = calculatePaymentBreakdown(totalAmount, rawInput);
+    if (paymentMode === 'cash' && (amountReceived === '' || Number(amountReceived) >= totalAmount)) {
+      return {
+        ...res,
+        numericReceived: Math.max(totalAmount, Number(amountReceived) || totalAmount),
+        balanceDue: 0,
+        paymentType: 'cash' as const,
+        paymentStatus: 'paid' as const,
+      };
+    }
+    return res;
+  }, [paymentMode, amountReceived, totalAmount]);
 
   const numericReceived = paymentBreakdown.numericReceived;
   const paymentType: PaymentType = paymentBreakdown.paymentType;
@@ -884,11 +929,12 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
       discountValue: Number(discountValue) || 0,
       discountAmount,
       totalAmount,
-      amountReceived: numericReceived,
-      paymentType,
-      paymentStatus,
-      balanceDue,
-      changeGiven,
+      amountReceived: paymentMode === 'credit' ? 0 : numericReceived,
+      paymentType: paymentMode === 'credit' ? 'credit' : paymentType,
+      paymentStatus: paymentMode === 'credit' ? 'credit' : paymentStatus,
+      paymentMethod: paymentMode === 'credit' ? 'Credit' : 'Cash',
+      balanceDue: paymentMode === 'credit' ? totalAmount : balanceDue,
+      changeGiven: paymentMode === 'credit' ? 0 : changeGiven,
       invoiceNamingPreference: namingChoice,
       notes: saleNotes.trim(),
       createdAt: editingSale ? editingSale.createdAt : new Date().toISOString(),
@@ -1961,9 +2007,12 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                   <div className="grid grid-cols-3 gap-1.5 p-1 bg-slate-200 rounded-xl">
                     <button
                       type="button"
-                      onClick={() => setAmountReceived(totalAmount)}
+                      onClick={() => {
+                        setPaymentMode('cash');
+                        setAmountReceived(totalAmount);
+                      }}
                       className={`py-1.5 px-2 rounded-lg text-xs font-black transition-all cursor-pointer flex flex-col items-center justify-center gap-0.5 ${
-                        numericReceived >= totalAmount && totalAmount > 0
+                        paymentMode === 'cash'
                           ? 'bg-emerald-600 text-white shadow-sm'
                           : 'text-slate-600 hover:text-slate-900 hover:bg-slate-300/70'
                       }`}
@@ -1974,9 +2023,12 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => setAmountReceived(Math.round(totalAmount / 2))}
+                      onClick={() => {
+                        setPaymentMode('partial');
+                        setAmountReceived(Math.round(totalAmount / 2));
+                      }}
                       className={`py-1.5 px-2 rounded-lg text-xs font-black transition-all cursor-pointer flex flex-col items-center justify-center gap-0.5 ${
-                        numericReceived > 0 && numericReceived < totalAmount && Math.abs(numericReceived - Math.round(totalAmount / 2)) <= 1
+                        paymentMode === 'partial'
                           ? 'bg-amber-600 text-white shadow-sm'
                           : 'text-slate-600 hover:text-slate-900 hover:bg-slate-300/70'
                       }`}
@@ -1987,15 +2039,18 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => setAmountReceived(0)}
+                      onClick={() => {
+                        setPaymentMode('credit');
+                        setAmountReceived(0);
+                      }}
                       className={`py-1.5 px-2 rounded-lg text-xs font-black transition-all cursor-pointer flex flex-col items-center justify-center gap-0.5 ${
-                        numericReceived === 0 && totalAmount > 0
+                        paymentMode === 'credit'
                           ? 'bg-red-600 text-white shadow-sm'
                           : 'text-slate-600 hover:text-slate-900 hover:bg-slate-300/70'
                       }`}
                     >
                       <span>Credit Sale</span>
-                      <span className="text-[10px] font-medium opacity-90">0% Paid</span>
+                      <span className="text-[10px] font-medium opacity-90">0% Paid (Khata)</span>
                     </button>
                   </div>
 
@@ -2006,7 +2061,10 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                       <div className="flex items-center gap-2 font-bold">
                         <button
                           type="button"
-                          onClick={() => setAmountReceived(Math.round(totalAmount * 0.25))}
+                          onClick={() => {
+                            setPaymentMode('partial');
+                            setAmountReceived(Math.round(totalAmount * 0.25));
+                          }}
                           className="text-slate-600 hover:text-red-600 cursor-pointer"
                         >
                           25%
@@ -2014,7 +2072,10 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                         <span>•</span>
                         <button
                           type="button"
-                          onClick={() => setAmountReceived(Math.round(totalAmount * 0.5))}
+                          onClick={() => {
+                            setPaymentMode('partial');
+                            setAmountReceived(Math.round(totalAmount * 0.5));
+                          }}
                           className="text-slate-600 hover:text-red-600 cursor-pointer"
                         >
                           50%
@@ -2022,7 +2083,10 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                         <span>•</span>
                         <button
                           type="button"
-                          onClick={() => setAmountReceived(Math.round(totalAmount * 0.75))}
+                          onClick={() => {
+                            setPaymentMode('partial');
+                            setAmountReceived(Math.round(totalAmount * 0.75));
+                          }}
                           className="text-slate-600 hover:text-red-600 cursor-pointer"
                         >
                           75%
@@ -2030,7 +2094,10 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                         <span>•</span>
                         <button
                           type="button"
-                          onClick={() => setAmountReceived(totalAmount)}
+                          onClick={() => {
+                            setPaymentMode('cash');
+                            setAmountReceived(totalAmount);
+                          }}
                           className="text-red-600 hover:text-red-800 underline cursor-pointer"
                         >
                           100%
@@ -2041,10 +2108,26 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                     <input
                       type="number"
                       min="0"
-                      value={amountReceived}
-                      onChange={(e) => setAmountReceived(e.target.value)}
-                      placeholder={`e.g. ${totalAmount}`}
-                      className="w-full px-3 py-2 bg-slate-200 border border-slate-300 rounded-xl text-sm font-black text-slate-900 focus:bg-white focus:outline-hidden focus:border-red-500"
+                      value={paymentMode === 'credit' ? 0 : amountReceived}
+                      disabled={paymentMode === 'credit'}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setAmountReceived(val);
+                        const num = Number(val) || 0;
+                        if (val === '0' || (val !== '' && num === 0)) {
+                          setPaymentMode('credit');
+                        } else if (num > 0 && num < totalAmount) {
+                          setPaymentMode('partial');
+                        } else if (num >= totalAmount) {
+                          setPaymentMode('cash');
+                        }
+                      }}
+                      placeholder={paymentMode === 'credit' ? '0 (Credit / Khata Sale)' : `e.g. ${totalAmount}`}
+                      className={`w-full px-3 py-2 border rounded-xl text-sm font-black transition-colors ${
+                        paymentMode === 'credit'
+                          ? 'bg-red-50 text-red-700 border-red-300 cursor-not-allowed'
+                          : 'bg-slate-200 border-slate-300 text-slate-900 focus:bg-white focus:outline-hidden focus:border-red-500'
+                      }`}
                     />
                   </div>
 
@@ -2054,7 +2137,10 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                       <button
                         key={amt}
                         type="button"
-                        onClick={() => setAmountReceived(amt)}
+                        onClick={() => {
+                          setPaymentMode(amt >= totalAmount ? 'cash' : 'partial');
+                          setAmountReceived(amt);
+                        }}
                         className="px-2 py-0.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-md text-[10px] font-bold transition-colors cursor-pointer"
                       >
                         +{amt.toLocaleString()}
@@ -2063,7 +2149,7 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                   </div>
 
                   {/* Payment Status Detailed Card */}
-                  {numericReceived >= totalAmount && totalAmount > 0 ? (
+                  {paymentMode === 'cash' && numericReceived >= totalAmount && totalAmount > 0 ? (
                     <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-1">
                       <div className="flex items-center justify-between font-black">
                         <span className="flex items-center gap-1.5">
@@ -2078,22 +2164,25 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                         </div>
                       ) : (
                         <div className="text-[11px] text-emerald-700">
-                          Invoice settled completely. In customer ledger, the invoice is recorded first, followed by the cash payment receipt.
+                          Invoice settled completely in cash at checkout. Added to counter cash in hand.
                         </div>
                       )}
                     </div>
-                  ) : numericReceived > 0 && numericReceived < totalAmount ? (
+                  ) : paymentMode === 'partial' && numericReceived > 0 && numericReceived < totalAmount ? (
                     <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
                       <div className="flex items-center justify-between font-black">
                         <span className="flex items-center gap-1.5">
                           <Clock className="w-4 h-4 text-amber-600" />
-                          <span>Status: SEMI-PAID / HALF PAID</span>
+                          <span>Status: SEMI-PAID / PARTIAL CASH</span>
                         </span>
-                        <span className="text-amber-800">Paid: {formatPKR(numericReceived)}</span>
+                        <span className="text-amber-800">Cash Paid: {formatPKR(numericReceived)}</span>
                       </div>
                       <div className="flex justify-between items-center text-[11px] font-bold pt-0.5 border-t border-amber-200/60">
-                        <span className="text-amber-700">Balance Due on Account:</span>
+                        <span className="text-amber-700">Balance Due on Khata:</span>
                         <span className="text-red-700 font-mono font-black">{formatPKR(balanceDue)}</span>
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        Only the cash paid ({formatPKR(numericReceived)}) enters Cash in Hand. The balance ({formatPKR(balanceDue)}) is recorded to customer ledger.
                       </div>
                     </div>
                   ) : (
@@ -2101,13 +2190,18 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                       <div className="flex items-center justify-between font-black">
                         <span className="flex items-center gap-1.5">
                           <AlertCircle className="w-4 h-4 text-red-600" />
-                          <span>Status: CREDIT SALE (Unpaid)</span>
+                          <span>Status: 100% CREDIT SALE (Khata Ledger)</span>
                         </span>
-                        <span>Paid: ₨ 0</span>
+                        <span className="bg-red-200/80 text-red-800 text-[10px] px-2 py-0.5 rounded font-bold uppercase">
+                          Zero Cash Received
+                        </span>
                       </div>
                       <div className="flex justify-between items-center text-[11px] font-bold pt-0.5 border-t border-red-200/60">
-                        <span className="text-red-700">Total Added to Customer Ledger:</span>
+                        <span className="text-red-700">Charged to Customer Ledger:</span>
                         <span className="text-red-800 font-mono font-black">{formatPKR(totalAmount)}</span>
+                      </div>
+                      <div className="text-[10px] text-red-600 font-medium">
+                        Zero cash collected at checkout. This sale will NOT increase Cash in Hand.
                       </div>
                     </div>
                   )}

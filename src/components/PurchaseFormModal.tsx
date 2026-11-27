@@ -55,6 +55,7 @@ export const PurchaseFormModal: React.FC<PurchaseFormModalProps> = ({
   const [updatePricesInInventory, setUpdatePricesInInventory] = useState<boolean>(true);
   const [notes, setNotes] = useState<string>('');
   const [error, setError] = useState<string>('');
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
 
   // Item Search in modal
   const [searchProductQuery, setSearchProductQuery] = useState<string>('');
@@ -63,6 +64,7 @@ export const PurchaseFormModal: React.FC<PurchaseFormModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
+      setIsSubmitting(false);
       if (editingPurchase) {
         setVendorId(editingPurchase.vendorId);
         setBillNumber(editingPurchase.billNumber || '');
@@ -183,6 +185,7 @@ export const PurchaseFormModal: React.FC<PurchaseFormModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     if (!vendorId) {
       setError('Please select a vendor');
       return;
@@ -195,6 +198,7 @@ export const PurchaseFormModal: React.FC<PurchaseFormModalProps> = ({
       setError('Please add at least one product item to the purchase bill');
       return;
     }
+    setIsSubmitting(true);
 
     let finalDateIso = new Date().toISOString();
     if (date) {
@@ -230,8 +234,12 @@ export const PurchaseFormModal: React.FC<PurchaseFormModalProps> = ({
       updatedAt: new Date().toISOString(),
     };
 
-    onSavePurchase(purchaseToSave, editingPurchase);
-    onClose();
+    try {
+      onSavePurchase(purchaseToSave, editingPurchase);
+      onClose();
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -592,10 +600,11 @@ export const PurchaseFormModal: React.FC<PurchaseFormModalProps> = ({
             <button
               type="submit"
               id="btn-submit-purchase-form"
-              className="px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-black shadow-md hover:shadow-lg transition-all flex items-center gap-2 cursor-pointer"
+              disabled={isSubmitting}
+              className="px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-black shadow-md hover:shadow-lg transition-all flex items-center gap-2 cursor-pointer"
             >
               <Check className="w-4 h-4 stroke-[3]" />
-              <span>{editingPurchase ? 'Update Purchase Bill' : 'Save Purchase & Update Stock'}</span>
+              <span>{isSubmitting ? 'Saving...' : (editingPurchase ? 'Update Purchase Bill' : 'Save Purchase & Update Stock')}</span>
             </button>
           </div>
         </form>

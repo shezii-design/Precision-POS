@@ -172,17 +172,31 @@ export function calculateUnifiedMetrics(params: {
   for (const s of sales) {
     const saleTotal = safeFinancialNumber(s.totalAmount, 0);
     const saleDiscount = safeFinancialNumber(s.discountAmount ?? (s as any).discount, 0);
-    const saleReceived = safeFinancialNumber(s.amountReceived, 0);
 
     // If sale invoice has linked return adjustments, use netBalanceDue if present
     const saleCredit = s.hasReturns && s.netBalanceDue !== undefined
       ? safeFinancialNumber(s.netBalanceDue, 0)
       : safeFinancialNumber(s.balanceDue, 0);
 
+    const isCreditSale = 
+      s.paymentType === 'credit' || 
+      s.paymentStatus === 'credit' || 
+      (typeof s.paymentMethod === 'string' && s.paymentMethod.toLowerCase() === 'credit') ||
+      (saleCredit >= saleTotal && saleTotal > 0 && safeFinancialNumber(s.amountReceived, 0) <= 0) ||
+      (safeFinancialNumber(s.amountReceived, 0) <= 0 && saleTotal > 0 && s.paymentType !== 'cash');
+
+    const effectiveReceived = isCreditSale
+      ? 0
+      : (s.paymentType === 'partial' || s.paymentStatus === 'partial' || saleCredit > 0
+          ? Math.min(safeFinancialNumber(s.amountReceived, 0), Math.max(0, saleTotal - saleCredit))
+          : safeFinancialNumber(s.amountReceived, 0));
+
+    const effectiveCredit = isCreditSale ? (saleCredit > 0 ? saleCredit : saleTotal) : saleCredit;
+
     grossRevenue = addFinancial(grossRevenue, saleTotal);
     salesDiscounts = addFinancial(salesDiscounts, saleDiscount);
-    grossCashReceived = addFinancial(grossCashReceived, saleReceived);
-    totalCreditOutstanding = addFinancial(totalCreditOutstanding, saleCredit);
+    grossCashReceived = addFinancial(grossCashReceived, effectiveReceived);
+    totalCreditOutstanding = addFinancial(totalCreditOutstanding, effectiveCredit);
 
     if (s.hasReturns && s.totalReturnedAmount) {
       saleEmbeddedReturnsAmount = addFinancial(saleEmbeddedReturnsAmount, s.totalReturnedAmount);

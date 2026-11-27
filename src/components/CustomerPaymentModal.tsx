@@ -52,9 +52,11 @@ export const CustomerPaymentModal: React.FC<CustomerPaymentModalProps> = ({
   const [receiptNumber, setReceiptNumber] = useState<string>('');
   const [notes, setNotes] = useState<string>('');
   const [error, setError] = useState<string>('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
+      setIsSubmitting(false);
       const now = new Date();
       const currentDateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
       const currentTimeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
@@ -144,6 +146,7 @@ export const CustomerPaymentModal: React.FC<CustomerPaymentModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     if (!selectedCustomerId) {
       setError('Please select a customer or company.');
       return;
@@ -154,6 +157,7 @@ export const CustomerPaymentModal: React.FC<CustomerPaymentModalProps> = ({
       setError('Please enter a valid positive payment amount in PKR.');
       return;
     }
+    setIsSubmitting(true);
 
     // Accurately compute ISO timestamp combining date and time
     let isoDateStr = '';
@@ -207,8 +211,12 @@ export const CustomerPaymentModal: React.FC<CustomerPaymentModalProps> = ({
       updatedAt: new Date().toISOString(),
     };
 
-    onSavePayment(entryData, editingEntry?.id);
-    onClose();
+    try {
+      onSavePayment(entryData, editingEntry?.id);
+      onClose();
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -530,14 +538,15 @@ export const CustomerPaymentModal: React.FC<CustomerPaymentModalProps> = ({
               </button>
               <button
                 type="submit"
-                className={`px-5 py-2.5 rounded-xl text-white text-xs font-black shadow-md transition-all flex items-center gap-2 cursor-pointer ${
+                disabled={isSubmitting}
+                className={`px-5 py-2.5 rounded-xl text-white text-xs font-black shadow-md transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                   entryType === 'payment_received'
                     ? 'bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800'
                     : 'bg-amber-600 hover:bg-amber-700 active:bg-amber-800'
                 }`}
               >
                 <CheckCircle2 className="w-4 h-4" />
-                <span>{editingEntry ? 'Update Entry' : (entryType === 'payment_received' ? 'Save Payment (Cash In)' : 'Save Refund')}</span>
+                <span>{isSubmitting ? 'Saving...' : (editingEntry ? 'Update Entry' : (entryType === 'payment_received' ? 'Save Payment (Cash In)' : 'Save Refund'))}</span>
               </button>
             </div>
           </form>

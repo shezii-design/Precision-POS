@@ -55,9 +55,11 @@ export const CashEntryModal: React.FC<CashEntryModalProps> = ({
   const [targetPurchaseId, setTargetPurchaseId] = useState<string>('advance');
   const [targetSaleId, setTargetSaleId] = useState<string>('advance');
   const [error, setError] = useState<string>('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
+      setIsSubmitting(false);
       const now = new Date();
       const currentDateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
       const currentTimeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
@@ -156,6 +158,7 @@ export const CashEntryModal: React.FC<CashEntryModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     if (!vendorId) {
       setError('Please select a vendor');
       return;
@@ -165,6 +168,7 @@ export const CashEntryModal: React.FC<CashEntryModalProps> = ({
       setError('Please enter a valid amount greater than 0');
       return;
     }
+    setIsSubmitting(true);
 
     let finalBillNumber = billNumber.trim();
     let finalReferenceId: string | undefined = undefined;
@@ -228,8 +232,12 @@ export const CashEntryModal: React.FC<CashEntryModalProps> = ({
       updatedAt: new Date().toISOString(),
     };
 
-    onSaveEntry(newEntryData, editingEntry?.id);
-    onClose();
+    try {
+      onSaveEntry(newEntryData, editingEntry?.id);
+      onClose();
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const selectedVendor = vendors.find(v => v.id === vendorId);
@@ -623,10 +631,11 @@ export const CashEntryModal: React.FC<CashEntryModalProps> = ({
             <button
               type="submit"
               id="btn-submit-cash-entry"
-              className="px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-sm font-bold shadow-md hover:shadow-lg transition-all flex items-center gap-2"
+              disabled={isSubmitting}
+              className="px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold shadow-md hover:shadow-lg transition-all flex items-center gap-2 cursor-pointer"
             >
               <Check className="w-4 h-4" />
-              <span>{editingEntry ? 'Update Ledger Entry' : 'Save to Ledger'}</span>
+              <span>{isSubmitting ? 'Saving...' : (editingEntry ? 'Update Ledger Entry' : 'Save to Ledger')}</span>
             </button>
           </div>
         </form>

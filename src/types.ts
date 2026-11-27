@@ -539,6 +539,8 @@ export interface Vendor {
   city?: string;
   openingBalance: number; // Initial balance we owe to vendor (in PKR)
   openingBalanceDate?: string; // ISO date string of opening balance
+  currentBalance?: number; // Active running balance owed to vendor (in PKR)
+  totalPurchases?: number; // All-time total gross purchases from vendor (in PKR)
   linkedProductIds: string[]; // IDs of products sourced / linked to this vendor
   notes?: string;
   createdAt: string;
@@ -607,6 +609,7 @@ export interface Purchase {
   amountPaid: number; // in PKR
   balanceDue: number; // totalAmount - amountPaid
   paymentStatus: 'paid' | 'partial' | 'unpaid';
+  paymentMethod?: 'Cash' | 'Bank Transfer' | 'Cheque' | 'Online / Raast' | 'Other' | string;
   updatePricesInInventory?: boolean; // Whether to update product's active costPrice and recalculate selling prices
   notes?: string;
   poId?: string; // Links to PurchaseOrder.id if generated from PO
