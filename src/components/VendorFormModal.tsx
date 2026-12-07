@@ -130,6 +130,8 @@ export const VendorFormModal: React.FC<VendorFormModalProps> = ({
       finalOpenDate = editingVendor?.openingBalanceDate || editingVendor?.createdAt || new Date().toISOString();
     }
 
+    const normalizedOpening = finalBalance === 0 ? 0 : finalBalance;
+
     const vendorToSave: Vendor = {
       id: editingVendor ? editingVendor.id : `vend-${Date.now()}`,
       businessName: businessName.trim(),
@@ -139,9 +141,12 @@ export const VendorFormModal: React.FC<VendorFormModalProps> = ({
       email: email.trim() || undefined,
       city: city.trim() || undefined,
       address: address.trim() || undefined,
-      openingBalance: finalBalance,
+      openingBalance: normalizedOpening,
       openingBalanceDate: finalOpenDate,
       linkedProductIds: editingVendor ? (editingVendor.linkedProductIds || []) : [],
+      linkedCustomerId: editingVendor?.linkedCustomerId,
+      currentBalance: editingVendor?.currentBalance,
+      totalPurchases: editingVendor?.totalPurchases,
       notes: notes.trim() || undefined,
       createdAt: editingVendor ? editingVendor.createdAt : finalOpenDate,
       updatedAt: new Date().toISOString(),

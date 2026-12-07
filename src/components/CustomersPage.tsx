@@ -78,6 +78,7 @@ interface CustomersPageProps {
     entryId?: string
   ) => void;
   onDeleteCustomerPayment?: (entryId: string) => void;
+  onSaveCustomerProfile?: (customerData: Partial<Customer>) => void;
 }
 
 export const CustomersPage: React.FC<CustomersPageProps> = ({
@@ -98,6 +99,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
   onEditSale,
   onSaveCustomerPayment,
   onDeleteCustomerPayment,
+  onSaveCustomerProfile,
 }) => {
   const safeCustomers = customers || [];
   const safeSales = sales || [];
@@ -242,6 +244,10 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
   // Save Customer Handler
   const handleSaveCustomer = (customerData: Partial<Customer>) => {
     if (typeof window !== 'undefined' && !window.navigator.onLine) { alert('Offline Mode (Read-Only)\nCannot perform write/edit actions while offline.'); return; }
+    if (onSaveCustomerProfile) {
+      onSaveCustomerProfile(customerData);
+      return;
+    }
     const updated = saveCustomer(customerData, customers);
     onUpdateCustomers(updated);
   };
@@ -304,6 +310,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
           onEditSale={onEditSale}
           onSavePayment={onSaveCustomerPayment || handleSavePayment}
           onDeletePaymentEntry={onDeleteCustomerPayment}
+          onSaveCustomerProfile={onSaveCustomerProfile}
         />
       );
     }
@@ -620,7 +627,24 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          setEditingCustomer(cust);
+                          const openLedger = safeCustomerLedger.find(
+                            le => le.type === 'opening_balance' && (le.customerId === cust.id || (cust.linkedVendor && le.customerId === cust.linkedVendor.id))
+                          );
+                          const openFromLedger = openLedger
+                            ? (Number(openLedger.debit) || 0) - (Number(openLedger.credit) || 0)
+                            : undefined;
+                          const resolvedOb = openFromLedger !== undefined
+                            ? openFromLedger
+                            : ((cust.openingBalance !== undefined && Number(cust.openingBalance) !== 0)
+                                ? Number(cust.openingBalance)
+                                : (cust.linkedVendor ? -(Number(cust.linkedVendor.openingBalance) || 0) : 0));
+                          const resolvedDate = openLedger?.date || cust.openingBalanceDate || cust.linkedVendor?.openingBalanceDate || cust.createdAt;
+                          setEditingCustomer({
+                            ...cust,
+                            openingBalance: resolvedOb,
+                            openingBalanceDate: resolvedDate,
+                            linkedVendorId: cust.linkedVendorId || cust.linkedVendor?.id,
+                          });
                           setCustomerModalType(cust.type || 'customer');
                           setShowCustomerModal(true);
                         }}

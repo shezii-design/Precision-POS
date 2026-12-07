@@ -137,7 +137,14 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
     const finalBalance = numBalance === 0 ? 0 : (balanceType === 'we_owe' ? -Math.abs(numBalance) : Math.abs(numBalance));
 
     const customerData: Partial<Customer> = {
-      ...(customer ? { id: customer.id } : {}),
+      ...(customer ? {
+        id: customer.id,
+        linkedVendorId: customer.linkedVendorId,
+        totalPurchases: customer.totalPurchases,
+        createdAt: customer.createdAt || finalOpenDate,
+      } : {
+        createdAt: finalOpenDate,
+      }),
       type,
       name: name.trim(),
       contactPerson: contactPerson.trim() || undefined,

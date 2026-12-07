@@ -145,13 +145,27 @@ async function exactSyncRows(
       return { success: true, count: 0 };
     }
 
-    // Upsert rows in safe batches of 100
+    // Upsert rows in safe batches of 100 (automatically strips unknown columns if live SQL schema hasn't migrated yet)
     for (let i = 0; i < rows.length; i += 100) {
-      const chunk = rows.slice(i, i + 100);
-      const { error: upsertErr } = await client.from(tableName).upsert(chunk, { onConflict: idCol });
-      if (upsertErr) {
+      let chunk = rows.slice(i, i + 100);
+      let attempts = 0;
+      while (attempts < 6) {
+        attempts++;
+        const { error: upsertErr } = await client.from(tableName).upsert(chunk, { onConflict: idCol });
+        if (!upsertErr) break;
         if (upsertErr.code === '42P01' || upsertErr.code === 'PGRST205') {
           return { success: false, count: 0, error: 'Table not initialized' };
+        }
+        const msg = upsertErr.message || '';
+        const colMatch = msg.match(/Could not find the '([^']+)' column/i) || msg.match(/column "([^"]+)"(?: of relation "[^"]+")? does not exist/i);
+        if ((upsertErr.code === 'PGRST204' || upsertErr.code === '42703') && colMatch && colMatch[1]) {
+          const badCol = colMatch[1];
+          chunk = chunk.map(row => {
+            const copy = { ...row };
+            delete copy[badCol];
+            return copy;
+          });
+          continue;
         }
         throw upsertErr;
       }
@@ -805,13 +819,14 @@ export async function executeSaleTransactionSupabase(
         .maybeSingle();
 
       const newTotalPurchases = (Number(existingCust?.total_purchases) || 0) + (Number(sale.totalAmount) || 0);
-      await client.from('customers').upsert({
+      await exactSyncRows(client, 'customers', [{
         id: custId,
         name: custName,
         phone: sale.customerPhone || null,
+        ...(sale.vendorId ? { linked_vendor_id: sale.vendorId } : {}),
         total_purchases: newTotalPurchases,
         updated_at: new Date().toISOString(),
-      }, { onConflict: 'id' });
+      }], 'id');
 
       const unpaid = Number(sale.balanceDue) || 0;
       if (unpaid > 0) {
@@ -1964,6 +1979,8 @@ CREATE TABLE IF NOT EXISTS customers (
   ntn TEXT,
   strn TEXT,
   opening_balance NUMERIC DEFAULT 0,
+  opening_balance_date TEXT,
+  linked_vendor_id TEXT,
   total_purchases NUMERIC DEFAULT 0,
   machines JSONB,
   notes TEXT,
@@ -2068,6 +2085,8 @@ CREATE TABLE IF NOT EXISTS vendors (
   address TEXT,
   city TEXT,
   opening_balance NUMERIC DEFAULT 0,
+  opening_balance_date TEXT,
+  linked_customer_id TEXT,
   linked_product_ids JSONB,
   notes TEXT,
   created_at TIMESTAMPTZ DEFAULT NOW(),
@@ -4299,6 +4318,8 @@ CREATE TABLE IF NOT EXISTS customers (
   ntn TEXT,
   strn TEXT,
   opening_balance NUMERIC DEFAULT 0,
+  opening_balance_date TEXT,
+  linked_vendor_id TEXT,
   total_purchases NUMERIC DEFAULT 0,
   machines JSONB,
   notes TEXT,
@@ -4341,6 +4362,8 @@ CREATE TABLE IF NOT EXISTS vendors (
   address TEXT,
   city TEXT,
   opening_balance NUMERIC DEFAULT 0,
+  opening_balance_date TEXT,
+  linked_customer_id TEXT,
   linked_product_ids JSONB,
   notes TEXT,
   created_at TIMESTAMPTZ DEFAULT NOW(),
@@ -4880,10 +4903,13 @@ export async function syncCustomersToSupabase(
         ntn: c.ntn || null,
         strn: c.strn || null,
         opening_balance: Number(c.openingBalance) || 0,
+        opening_balance_date: c.openingBalanceDate || null,
+        linked_vendor_id: c.linkedVendorId || null,
         total_purchases: Number(c.totalPurchases) || 0,
         machines: c.machines || [],
         notes: c.notes || null,
-        updated_at: new Date().toISOString(),
+        created_at: c.createdAt || new Date().toISOString(),
+        updated_at: c.updatedAt || new Date().toISOString(),
       }));
 
       const custRes = await exactSyncRows(client, 'customers', customerRows, 'id');
@@ -4908,13 +4934,11 @@ export async function syncCustomersToSupabase(
         payment_method: l.paymentMethod || null,
         receipt_number: l.receiptNumber || null,
         notes: l.notes || null,
+        updated_at: l.updatedAt || new Date().toISOString(),
       }));
 
-      const { error: ledErr } = await client
-        .from('customer_ledger')
-        .upsert(ledgerRows, { onConflict: 'id' });
-
-      if (ledErr) return { success: false, customerCount: customers.length, ledgerCount: 0, error: ledErr.message };
+      const ledRes = await exactSyncRows(client, 'customer_ledger', ledgerRows, 'id');
+      if (!ledRes.success) return { success: false, customerCount: customers.length, ledgerCount: 0, error: ledRes.error };
     }
 
     return { success: true, customerCount: customers.length, ledgerCount: ledgerEntries.length };
@@ -4949,6 +4973,8 @@ export async function fetchCustomersFromSupabase(
       ntn: row.ntn || undefined,
       strn: row.strn || undefined,
       openingBalance: Number(row.opening_balance) || 0,
+      openingBalanceDate: row.opening_balance_date || undefined,
+      linkedVendorId: row.linked_vendor_id || undefined,
       totalPurchases: Number(row.total_purchases) || 0,
       machines: safeJsonArray<any>(row.machines),
       notes: row.notes || undefined,
@@ -4973,6 +4999,7 @@ export async function fetchCustomersFromSupabase(
       receiptNumber: row.receipt_number || undefined,
       notes: row.notes || undefined,
       createdAt: row.created_at || new Date().toISOString(),
+      updatedAt: row.updated_at || undefined,
     }));
 
     return { success: true, customers, ledger };
@@ -5000,9 +5027,12 @@ export async function syncVendorsAndPurchasesToSupabase(
         address: v.address || null,
         city: v.city || null,
         opening_balance: Number(v.openingBalance) || 0,
+        opening_balance_date: v.openingBalanceDate || null,
+        linked_customer_id: v.linkedCustomerId || null,
         linked_product_ids: v.linkedProductIds || [],
         notes: v.notes || null,
-        updated_at: new Date().toISOString(),
+        created_at: v.createdAt || new Date().toISOString(),
+        updated_at: v.updatedAt || new Date().toISOString(),
       }));
 
       const vRes = await exactSyncRows(client, 'vendors', vendorRows, 'id');
@@ -5437,21 +5467,35 @@ export async function syncVendorLedgerToSupabase(
       payment_method: v.paymentMethod || null,
       receipt_number: v.receiptNumber || null,
       notes: v.notes || null,
+      updated_at: v.updatedAt || new Date().toISOString(),
     }));
 
     if (rows.length > 0) {
-      for (let i = 0; i < rows.length; i += 100) {
-        const { error: upsertErr } = await client
-          .from('vendor_ledger')
-          .upsert(rows.slice(i, i + 100), { onConflict: 'id' });
-        if (upsertErr) throw upsertErr;
-      }
+      const res = await exactSyncRows(client, 'vendor_ledger', rows, 'id');
+      if (!res.success) return { success: false, count: 0, error: res.error };
     }
 
     return { success: true, count: rows.length };
   } catch (err: unknown) {
     const errorMsg = getErrorMessage(err);
     return { success: false, count: 0, error: errorMsg };
+  }
+}
+
+export async function deleteLedgerEntriesFromSupabase(
+  client: SupabaseClient,
+  vendorLedgerIds: string[] = [],
+  customerLedgerIds: string[] = []
+): Promise<void> {
+  try {
+    if (vendorLedgerIds.length > 0) {
+      await client.from('vendor_ledger').delete().in('id', vendorLedgerIds);
+    }
+    if (customerLedgerIds.length > 0) {
+      await client.from('customer_ledger').delete().in('id', customerLedgerIds);
+    }
+  } catch (err) {
+    console.warn('Failed to delete stale opening balance ledger entries from Supabase:', err);
   }
 }
 
@@ -5481,6 +5525,7 @@ export async function fetchVendorLedgerFromSupabase(
       receiptNumber: r.receipt_number || undefined,
       notes: r.notes || undefined,
       createdAt: r.created_at || new Date().toISOString(),
+      updatedAt: r.updated_at || undefined,
     }));
     return { success: true, ledger };
   } catch (err: unknown) {
@@ -5674,6 +5719,8 @@ export async function fetchVendorsAndPurchasesFromSupabase(
       address: r.address || undefined,
       city: r.city || undefined,
       openingBalance: Number(r.opening_balance) || 0,
+      openingBalanceDate: r.opening_balance_date || undefined,
+      linkedCustomerId: r.linked_customer_id || undefined,
       linkedProductIds: safeJsonArray<string>(r.linked_product_ids),
       notes: r.notes || undefined,
       createdAt: r.created_at || new Date().toISOString(),
@@ -6037,6 +6084,34 @@ export async function fetchAllFromSupabase(client: SupabaseClient): Promise<{
       fetchPricingSettingsFromSupabase(client),
     ]);
 
+    // Hydrate openingBalanceDate (and canonical openingBalance) from ledger opening_balance entries
+    // in case the DB schema does not yet have opening_balance_date columns.
+    const hydratedCustomers = custRes.customers.map(c => {
+      const cOpen = custRes.ledger.find(e => e.type === 'opening_balance' && e.id === `CLE-OPEN-${c.id}`)
+        || custRes.ledger.find(e => e.type === 'opening_balance' && e.customerId === c.id);
+      if (!cOpen) return c;
+      const openNet = (Number(cOpen.debit) || (Number(cOpen.amount) > 0 ? Number(cOpen.amount) : 0))
+        - (Number(cOpen.credit) || (Number(cOpen.amount) < 0 ? Math.abs(Number(cOpen.amount)) : 0));
+      return {
+        ...c,
+        openingBalance: cOpen.id?.startsWith('CLE-OPEN-') ? openNet : c.openingBalance,
+        openingBalanceDate: c.openingBalanceDate || cOpen.date || undefined,
+      };
+    });
+
+    const hydratedVendors = vendRes.vendors.map(v => {
+      const vOpen = vendLedgerRes.ledger.find(e => e.type === 'opening_balance' && e.id === `VLE-OPEN-${v.id}`)
+        || vendLedgerRes.ledger.find(e => e.type === 'opening_balance' && e.vendorId === v.id);
+      if (!vOpen) return v;
+      const openNet = (Number(vOpen.credit) || (Number(vOpen.amount) > 0 ? Number(vOpen.amount) : 0))
+        - (Number(vOpen.debit) || (Number(vOpen.amount) < 0 ? Math.abs(Number(vOpen.amount)) : 0));
+      return {
+        ...v,
+        openingBalance: vOpen.id?.startsWith('VLE-OPEN-') ? openNet : v.openingBalance,
+        openingBalanceDate: v.openingBalanceDate || vOpen.date || undefined,
+      };
+    });
+
     return {
       success: true,
       data: {
@@ -6044,11 +6119,11 @@ export async function fetchAllFromSupabase(client: SupabaseClient): Promise<{
         brands: masterRes.brands,
         types: masterRes.types,
         locations: masterRes.locations,
-        customers: custRes.customers,
+        customers: hydratedCustomers,
         customerLedger: custRes.ledger,
         sales: salesRes.sales,
         customerReturns: custRetRes.returns,
-        vendors: vendRes.vendors,
+        vendors: hydratedVendors,
         vendorLedger: vendLedgerRes.ledger,
         vendorReturns: vendRetRes.returns,
         purchases: vendRes.purchases,
@@ -7419,6 +7494,28 @@ END $$;
 DO $$ 
 BEGIN 
     BEGIN
+        ALTER TABLE customers ADD COLUMN opening_balance_date TEXT;
+    EXCEPTION
+        WHEN duplicate_column THEN null;
+    END;
+END $$;
+
+
+
+DO $$ 
+BEGIN 
+    BEGIN
+        ALTER TABLE customers ADD COLUMN linked_vendor_id TEXT;
+    EXCEPTION
+        WHEN duplicate_column THEN null;
+    END;
+END $$;
+
+
+
+DO $$ 
+BEGIN 
+    BEGIN
         ALTER TABLE customers ADD COLUMN total_purchases NUMERIC DEFAULT 0;
     EXCEPTION
         WHEN duplicate_column THEN null;
@@ -8245,6 +8342,28 @@ DO $$
 BEGIN 
     BEGIN
         ALTER TABLE vendors ADD COLUMN opening_balance NUMERIC DEFAULT 0;
+    EXCEPTION
+        WHEN duplicate_column THEN null;
+    END;
+END $$;
+
+
+
+DO $$ 
+BEGIN 
+    BEGIN
+        ALTER TABLE vendors ADD COLUMN opening_balance_date TEXT;
+    EXCEPTION
+        WHEN duplicate_column THEN null;
+    END;
+END $$;
+
+
+
+DO $$ 
+BEGIN 
+    BEGIN
+        ALTER TABLE vendors ADD COLUMN linked_customer_id TEXT;
     EXCEPTION
         WHEN duplicate_column THEN null;
     END;

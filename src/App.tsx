@@ -101,7 +101,10 @@ import {
   calculateProductStockValue,
   auditAndDetectStockDiscrepancies,
   getStoredDiscrepancyLogs,
-  normalizeEntityName
+  normalizeEntityName,
+  saveVendorAndSyncCounterparty,
+  saveCustomerAndSyncCounterparty,
+  flushPendingStorageWrites
 } from './services/storage';
 import { 
   getStoredAuthState, 
@@ -144,7 +147,11 @@ import {
   deleteExpenseFromSupabase,
   syncExpensesToSupabase,
   deletePurchaseFromSupabase,
-  deletePurchaseOrderFromSupabase
+  deletePurchaseOrderFromSupabase,
+  syncVendorsAndPurchasesToSupabase,
+  syncVendorLedgerToSupabase,
+  syncCustomersToSupabase,
+  deleteLedgerEntriesFromSupabase
 } from './services/supabase';
 import { SectionErrorBoundary } from './components/ErrorBoundary';
 
@@ -1096,22 +1103,102 @@ export default function App() {
   const handleSaveVendor = (savedVendor: Vendor) => {
     if (!isOnline) { showToast('Offline Mode (Read-Only)', 'Cannot perform write/edit actions while offline.', ); return; }
     const exists = vendors.some(v => v.id === savedVendor.id);
-    let updated: Vendor[];
-    if (exists) {
-      updated = vendors.map(v => v.id === savedVendor.id ? savedVendor : v);
-      showToast(`Vendor ${savedVendor.businessName} Updated`, 'Saved');
-    } else {
-      updated = [savedVendor, ...vendors];
-      showToast(`Vendor ${savedVendor.businessName} Registered`, 'Added');
-    }
-    setVendors(updated);
-    saveStoredVendors(updated);
+    const res = saveVendorAndSyncCounterparty(
+      savedVendor,
+      vendors,
+      ledgerEntries,
+      customers,
+      customerLedger
+    );
 
-    if (selectedVendorForDetails && selectedVendorForDetails.id === savedVendor.id) {
-      setSelectedVendorForDetails(savedVendor);
+    setVendors(res.updatedVendors);
+    setLedgerEntries(res.updatedVendorLedger);
+    setCustomers(res.updatedCustomers);
+    setCustomerLedger(res.updatedCustomerLedger);
+
+    if (exists) {
+      showToast(`Vendor ${res.savedVendor.businessName} Updated`, 'Saved');
+    } else {
+      showToast(`Vendor ${res.savedVendor.businessName} Registered`, 'Added');
     }
+
+    if (selectedVendorForDetails && selectedVendorForDetails.id === res.savedVendor.id) {
+      setSelectedVendorForDetails(res.savedVendor);
+    }
+
+    if (supabaseConfig.enabled && supabaseConfig.url && supabaseConfig.anonKey) {
+      const client = getSupabaseClient(supabaseConfig);
+      if (client) {
+        Promise.all([
+          deleteLedgerEntriesFromSupabase(client, res.deletedVendorLedgerIds, res.deletedCustomerLedgerIds),
+          syncVendorsAndPurchasesToSupabase(client, res.updatedVendors, [], []),
+          syncVendorLedgerToSupabase(client, res.updatedVendorLedger),
+          syncCustomersToSupabase(client, res.updatedCustomers, res.updatedCustomerLedger),
+        ])
+          .then(() => {
+            if (prevSyncState.current) {
+              prevSyncState.current.vendors = res.updatedVendors;
+              prevSyncState.current.vendorLedger = res.updatedVendorLedger;
+              prevSyncState.current.customers = res.updatedCustomers;
+              prevSyncState.current.customerLedger = res.updatedCustomerLedger;
+            }
+          })
+          .catch(err => console.warn('Immediate vendor opening balance sync warning:', err));
+      }
+    }
+
     setShowVendorFormModal(false);
     setEditingVendor(null);
+  };
+
+  const handleSaveCustomerProfile = (customerData: Partial<Customer>) => {
+    if (!isOnline) { showToast('Offline Mode (Read-Only)', 'Cannot perform write/edit actions while offline.', ); return; }
+    const isEdit = Boolean(customerData.id);
+    const res = saveCustomerAndSyncCounterparty(
+      customerData,
+      customers,
+      customerLedger,
+      vendors,
+      ledgerEntries
+    );
+
+    setCustomers(res.updatedCustomers);
+    setCustomerLedger(res.updatedCustomerLedger);
+    setVendors(res.updatedVendors);
+    setLedgerEntries(res.updatedVendorLedger);
+
+    if (selectedVendorForDetails && res.syncedVendor && selectedVendorForDetails.id === res.syncedVendor.id) {
+      setSelectedVendorForDetails(res.syncedVendor);
+    }
+
+    if (supabaseConfig.enabled && supabaseConfig.url && supabaseConfig.anonKey) {
+      const client = getSupabaseClient(supabaseConfig);
+      if (client) {
+        const tasks: Promise<any>[] = [
+          deleteLedgerEntriesFromSupabase(client, res.deletedVendorLedgerIds, res.deletedCustomerLedgerIds),
+          syncCustomersToSupabase(client, res.updatedCustomers, res.updatedCustomerLedger),
+        ];
+        if (res.syncedVendor || res.deletedVendorLedgerIds.length > 0) {
+          tasks.push(syncVendorsAndPurchasesToSupabase(client, res.updatedVendors, [], []));
+          tasks.push(syncVendorLedgerToSupabase(client, res.updatedVendorLedger));
+        }
+        Promise.all(tasks)
+          .then(() => {
+            if (prevSyncState.current) {
+              prevSyncState.current.customers = res.updatedCustomers;
+              prevSyncState.current.customerLedger = res.updatedCustomerLedger;
+              prevSyncState.current.vendors = res.updatedVendors;
+              prevSyncState.current.vendorLedger = res.updatedVendorLedger;
+            }
+          })
+          .catch(err => console.warn('Immediate customer opening balance sync warning:', err));
+      }
+    }
+
+    showToast(
+      isEdit ? `Customer ${res.savedCustomer.name} Updated` : `Customer ${res.savedCustomer.name} Saved`,
+      'Saved'
+    );
   };
 
   const handleDeleteVendor = (vendorId: string) => {
@@ -2933,8 +3020,16 @@ export default function App() {
             purchases={purchases}
             vendorLedger={ledgerEntries}
             onOpenNewSale={isActionAllowed(currentEmployee, 'canCreateSales') ? (cId, items) => handleOpenNewSale(cId, items) : undefined}
-            onUpdateCustomers={setCustomers}
-            onUpdateLedger={setCustomerLedger}
+            onUpdateCustomers={(updatedCusts) => {
+              setCustomers(updatedCusts);
+              saveStoredCustomers(updatedCusts);
+              flushPendingStorageWrites();
+            }}
+            onUpdateLedger={(updatedLed) => {
+              setCustomerLedger(updatedLed);
+              saveStoredCustomerLedger(updatedLed);
+              flushPendingStorageWrites();
+            }}
             onUpdateProducts={setProducts}
             onUpdateSales={(updatedSales) => {
               setSales(updatedSales);
@@ -2944,6 +3039,7 @@ export default function App() {
             onEditSale={isActionAllowed(currentEmployee, 'canEditSales') ? handleEditSale : undefined}
             onSaveCustomerPayment={handleSaveCustomerPayment}
             onDeleteCustomerPayment={handleDeleteCustomerPayment}
+            onSaveCustomerProfile={handleSaveCustomerProfile}
           />
         ) : currentView === 'vendors' ? (
           selectedVendorForDetails ? (

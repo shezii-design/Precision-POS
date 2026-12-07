@@ -980,9 +980,14 @@ export function recordSaleAndUpdateInventory(
     if (existingIndex >= 0) {
       const current = updatedCustomers[existingIndex];
       targetCustomerId = current.id;
+      const syncedOpening = (matchingVendor && (current.openingBalance === undefined || Number(current.openingBalance) === 0) && Number(matchingVendor.openingBalance || 0) !== 0)
+        ? -safeFinancialNumber(matchingVendor.openingBalance, 0)
+        : current.openingBalance;
       updatedCustomers[existingIndex] = {
         ...current,
         phone: sale.customerPhone || current.phone,
+        openingBalance: syncedOpening,
+        openingBalanceDate: current.openingBalanceDate || matchingVendor?.openingBalanceDate,
         linkedVendorId: matchingVendor ? matchingVendor.id : current.linkedVendorId,
         totalPurchases: (current.totalPurchases || 0) + sale.totalAmount,
         updatedAt: new Date().toISOString(),
@@ -990,14 +995,20 @@ export function recordSaleAndUpdateInventory(
     } else {
       const newCustId = (targetCustomerId && !targetCustomerId.startsWith('vend-')) ? targetCustomerId : `cust-${Date.now()}`;
       targetCustomerId = newCustId;
+      const mirroredOpening = matchingVendor && Number(matchingVendor.openingBalance || 0) !== 0
+        ? -safeFinancialNumber(matchingVendor.openingBalance, 0)
+        : 0;
       updatedCustomers.push({
         id: newCustId,
         type: 'customer',
         name: sale.customerName.trim(),
         phone: sale.customerPhone?.trim(),
+        openingBalance: mirroredOpening,
+        openingBalanceDate: matchingVendor?.openingBalanceDate,
         linkedVendorId: matchingVendor ? matchingVendor.id : undefined,
         totalPurchases: sale.totalAmount,
         createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
       });
     }
   }
@@ -1279,15 +1290,20 @@ export function calculateCustomerNetBalance(
   
   let ledgerDebits = 0;
   let ledgerCredits = 0;
-  let openBalFromLedger: number | null = null;
+  let openEntryChosen: CustomerLedgerEntry | null = null;
+  let openEntryTime = -1;
 
   for (const entry of customerEntries) {
     if (matchingVendor && entry.id?.startsWith('CLE-VR-')) continue; // Handled cleanly via vendorLedger & VendorReturn
     const eType = (entry.type as string) === 'debit' ? 'sale' : ((entry.type as string) === 'credit' ? 'payment_received' : entry.type);
     if (eType === 'opening_balance') {
-      const d = safeFinancialNumber(entry.debit) || (entry.amount > 0 ? safeFinancialNumber(entry.amount) : 0);
-      const c = safeFinancialNumber(entry.credit) || (entry.amount < 0 ? Math.abs(safeFinancialNumber(entry.amount)) : 0);
-      openBalFromLedger = subtractFinancial(d, c);
+      const isCanonical = Boolean(entry.id?.startsWith('CLE-OPEN-'));
+      const ts = parseDateTimestamp(entry.updatedAt || entry.createdAt || entry.date || '');
+      const prevCanonical = Boolean(openEntryChosen?.id?.startsWith('CLE-OPEN-'));
+      if (!openEntryChosen || (isCanonical && !prevCanonical) || (isCanonical === prevCanonical && ts >= openEntryTime)) {
+        openEntryChosen = entry;
+        openEntryTime = ts;
+      }
     } else if (eType === 'payment_received') {
       ledgerCredits = addFinancial(ledgerCredits, entry.amount ?? entry.credit ?? 0);
     } else if (eType === 'cash_refund') {
@@ -1296,6 +1312,13 @@ export function calculateCustomerNetBalance(
       ledgerDebits = addFinancial(ledgerDebits, entry.debit ?? (entry.amount > 0 ? entry.amount : 0));
       ledgerCredits = addFinancial(ledgerCredits, entry.credit ?? (entry.amount < 0 ? Math.abs(entry.amount) : 0));
     }
+  }
+
+  let openBalFromLedger: number | null = null;
+  if (openEntryChosen) {
+    const d = safeFinancialNumber(openEntryChosen.debit) || (openEntryChosen.amount > 0 ? safeFinancialNumber(openEntryChosen.amount) : 0);
+    const c = safeFinancialNumber(openEntryChosen.credit) || (openEntryChosen.amount < 0 ? Math.abs(safeFinancialNumber(openEntryChosen.amount)) : 0);
+    openBalFromLedger = subtractFinancial(d, c);
   }
 
   let vendorPurchasesTotal = 0;
@@ -1361,12 +1384,14 @@ export function calculateCustomerNetBalance(
     }
   }
 
+  let vendorOpenEntryChosen: VendorLedgerEntry | null = null;
   let openBalFromVendorLedger: number | null = null;
   if (matchingVendor) {
-    const vendorOpenEntry = vEntries.find(e => e.type === 'opening_balance');
-    if (vendorOpenEntry) {
-      const vc = safeFinancialNumber(vendorOpenEntry.credit) || (Number(vendorOpenEntry.amount) > 0 ? safeFinancialNumber(vendorOpenEntry.amount) : 0);
-      const vd = safeFinancialNumber(vendorOpenEntry.debit) || (Number(vendorOpenEntry.amount) < 0 ? Math.abs(safeFinancialNumber(vendorOpenEntry.amount)) : 0);
+    const openVendorEntries = vEntries.filter(e => e.type === 'opening_balance');
+    vendorOpenEntryChosen = openVendorEntries.find(e => e.id?.startsWith('VLE-OPEN-')) || openVendorEntries[0] || null;
+    if (vendorOpenEntryChosen) {
+      const vc = safeFinancialNumber(vendorOpenEntryChosen.credit) || (Number(vendorOpenEntryChosen.amount) > 0 ? safeFinancialNumber(vendorOpenEntryChosen.amount) : 0);
+      const vd = safeFinancialNumber(vendorOpenEntryChosen.debit) || (Number(vendorOpenEntryChosen.amount) < 0 ? Math.abs(safeFinancialNumber(vendorOpenEntryChosen.amount)) : 0);
       // Vendor Credit (we owe) -> negative customer net; Vendor Debit (they owe us) -> positive customer net
       openBalFromVendorLedger = subtractFinancial(vd, vc);
     }
@@ -1374,11 +1399,25 @@ export function calculateCustomerNetBalance(
 
   const directCustOpening = safeFinancialNumber(openingBalance, 0);
   const vendorCardOpening = matchingVendor ? -safeFinancialNumber(matchingVendor.openingBalance, 0) : 0;
-  const effectiveOpeningBalance = openBalFromLedger !== null 
-    ? openBalFromLedger 
-    : (directCustOpening !== 0 
-        ? directCustOpening 
-        : (openBalFromVendorLedger !== null ? openBalFromVendorLedger : vendorCardOpening));
+  const custHasCanonical = Boolean(openEntryChosen?.id?.startsWith('CLE-OPEN-'));
+  const vendHasCanonical = Boolean(vendorOpenEntryChosen?.id?.startsWith('VLE-OPEN-'));
+
+  let effectiveOpeningBalance = 0;
+  if (vendHasCanonical && !custHasCanonical) {
+    effectiveOpeningBalance = openBalFromVendorLedger !== null ? openBalFromVendorLedger : vendorCardOpening;
+  } else if (custHasCanonical && vendHasCanonical && openEntryChosen && vendorOpenEntryChosen) {
+    const custTs = parseDateTimestamp(openEntryChosen.updatedAt || openEntryChosen.createdAt || '');
+    const vendTs = parseDateTimestamp(vendorOpenEntryChosen.updatedAt || vendorOpenEntryChosen.createdAt || '');
+    effectiveOpeningBalance = vendTs > custTs
+      ? (openBalFromVendorLedger ?? vendorCardOpening)
+      : (openBalFromLedger ?? directCustOpening);
+  } else {
+    effectiveOpeningBalance = openBalFromLedger !== null
+      ? openBalFromLedger
+      : (directCustOpening !== 0
+          ? directCustOpening
+          : (openBalFromVendorLedger !== null ? openBalFromVendorLedger : vendorCardOpening));
+  }
   const netBalance = addFinancial(
     effectiveOpeningBalance,
     totalInvoicedSales,
@@ -1439,14 +1478,38 @@ export function computeCustomerLedgerRows(
     : [];
 
   // 2. Opening Balance row
-  const openEntry = directEntries.find(e => e.type === 'opening_balance');
-  const openVendorEntry = matchingVendorEntries.find(e => e.type === 'opening_balance');
+  const custOpenEntries = directEntries.filter(e => e.type === 'opening_balance');
+  const openEntry = custOpenEntries.find(e => e.id?.startsWith('CLE-OPEN-')) || custOpenEntries[0];
+  const vendOpenEntries = matchingVendorEntries.filter(e => e.type === 'opening_balance');
+  const openVendorEntry = vendOpenEntries.find(e => e.id?.startsWith('VLE-OPEN-')) || vendOpenEntries[0];
   let openDebit = 0;
   let openCredit = 0;
   let openDate = customer.openingBalanceDate || matchingVendor?.openingBalanceDate || customer.createdAt || new Date(Date.now() - 365 * 86400000).toISOString();
   let fromVendorOpening = false;
 
-  if (openEntry) {
+  const custHasCanonical = Boolean(openEntry?.id?.startsWith('CLE-OPEN-'));
+  const vendHasCanonical = Boolean(openVendorEntry?.id?.startsWith('VLE-OPEN-'));
+  const preferVendorCanonical = Boolean(
+    matchingVendor && (
+      (vendHasCanonical && !custHasCanonical) ||
+      (vendHasCanonical && custHasCanonical && openEntry && openVendorEntry &&
+        parseDateTimestamp(openVendorEntry.updatedAt || openVendorEntry.createdAt || '') >
+        parseDateTimestamp(openEntry.updatedAt || openEntry.createdAt || ''))
+    )
+  );
+
+  if (preferVendorCanonical && openVendorEntry) {
+    fromVendorOpening = true;
+    openCredit = Number(openVendorEntry.credit) || (Number(openVendorEntry.amount) > 0 ? Number(openVendorEntry.amount) : 0);
+    openDebit = Number(openVendorEntry.debit) || (Number(openVendorEntry.amount) < 0 ? Math.abs(Number(openVendorEntry.amount)) : 0);
+    openDate = openVendorEntry.date || openVendorEntry.createdAt || matchingVendor?.openingBalanceDate || openDate;
+  } else if (preferVendorCanonical && matchingVendor) {
+    fromVendorOpening = true;
+    const rawCustomerOpening = -(Number(matchingVendor.openingBalance) || 0);
+    if (rawCustomerOpening > 0) openDebit = rawCustomerOpening;
+    else if (rawCustomerOpening < 0) openCredit = Math.abs(rawCustomerOpening);
+    openDate = matchingVendor.openingBalanceDate || openDate;
+  } else if (openEntry) {
     openDebit = Number(openEntry.debit) || (Number(openEntry.amount) > 0 ? Number(openEntry.amount) : 0);
     openCredit = Number(openEntry.credit) || (Number(openEntry.amount) < 0 ? Math.abs(Number(openEntry.amount)) : 0);
     openDate = openEntry.date || openEntry.createdAt || openDate;
@@ -2258,6 +2321,7 @@ export function saveCustomer(
         : c
     );
   } else {
+    const nowIso = new Date().toISOString();
     const newCustomer: Customer = {
       id: `cust-${Date.now()}`,
       type: customerData.type || 'customer',
@@ -2271,17 +2335,327 @@ export function saveCustomer(
       ntn: customerData.ntn?.trim(),
       strn: customerData.strn?.trim(),
       openingBalance: Number(customerData.openingBalance) || 0,
+      openingBalanceDate: customerData.openingBalanceDate || customerData.createdAt || nowIso,
+      linkedVendorId: customerData.linkedVendorId,
       notes: customerData.notes?.trim(),
-      totalPurchases: 0,
+      totalPurchases: Number(customerData.totalPurchases) || 0,
       machines: customerData.machines || [],
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: customerData.createdAt || customerData.openingBalanceDate || nowIso,
+      updatedAt: nowIso,
     };
     updatedCustomers = [newCustomer, ...currentCustomers];
   }
 
   saveStoredCustomers(updatedCustomers);
+  flushPendingStorageWrites();
   return updatedCustomers;
+}
+
+/**
+ * Saves a Vendor profile and synchronizes its canonical opening balance (amount, sign, date, time)
+ * to both vendor_ledger and any linked/matching Customer account + customer_ledger.
+ */
+export function saveVendorAndSyncCounterparty(
+  vendorToSave: Vendor,
+  currentVendors: Vendor[],
+  currentVendorLedger: VendorLedgerEntry[],
+  currentCustomers: Customer[],
+  currentCustomerLedger: CustomerLedgerEntry[]
+): {
+  updatedVendors: Vendor[];
+  updatedVendorLedger: VendorLedgerEntry[];
+  updatedCustomers: Customer[];
+  updatedCustomerLedger: CustomerLedgerEntry[];
+  deletedVendorLedgerIds: string[];
+  deletedCustomerLedgerIds: string[];
+  savedVendor: Vendor;
+  syncedCustomer?: Customer;
+} {
+  const nowIso = new Date().toISOString();
+  const normalizedOb = Number(vendorToSave.openingBalance) || 0;
+  const openDate = vendorToSave.openingBalanceDate || vendorToSave.createdAt || nowIso;
+
+  const matchedCustomer = findMatchingCustomerForVendor(vendorToSave, currentCustomers);
+  const savedVendor: Vendor = {
+    ...vendorToSave,
+    openingBalance: normalizedOb,
+    openingBalanceDate: openDate,
+    linkedCustomerId: matchedCustomer ? matchedCustomer.id : vendorToSave.linkedCustomerId,
+    updatedAt: nowIso,
+  };
+
+  const exists = currentVendors.some(v => v.id === savedVendor.id);
+  const updatedVendors = exists
+    ? currentVendors.map(v => (v.id === savedVendor.id ? savedVendor : v))
+    : [savedVendor, ...currentVendors];
+
+  // Sync canonical Vendor Opening Balance ledger entry & clean stale duplicates
+  const vNameNorm = normalizeEntityName(savedVendor.businessName);
+  const matchedVendorIds = new Set<string>([savedVendor.id]);
+  if (savedVendor.linkedCustomerId) matchedVendorIds.add(savedVendor.linkedCustomerId);
+  if (matchedCustomer?.id) matchedVendorIds.add(matchedCustomer.id);
+
+  const deletedVendorLedgerIds: string[] = [];
+  const canonicalVId = `VLE-OPEN-${savedVendor.id}`;
+
+  let updatedVendorLedger = deduplicateVendorLedger(currentVendorLedger).filter(e => {
+    if (e.type !== 'opening_balance') return true;
+    const isForThisVendor =
+      (e.vendorId && matchedVendorIds.has(e.vendorId)) ||
+      (vNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === vNameNorm);
+    if (!isForThisVendor) return true;
+    if (normalizedOb !== 0 && e.id === canonicalVId) return false; // replaced below
+    deletedVendorLedgerIds.push(e.id);
+    return false;
+  });
+
+  if (normalizedOb !== 0) {
+    const vCredit = normalizedOb > 0 ? normalizedOb : 0;
+    const vDebit = normalizedOb < 0 ? Math.abs(normalizedOb) : 0;
+    const vOpenEntry: VendorLedgerEntry = {
+      id: canonicalVId,
+      vendorId: savedVendor.id,
+      vendorName: savedVendor.businessName,
+      date: openDate,
+      type: 'opening_balance',
+      entryCode: 'Opening',
+      description: normalizedOb < 0
+        ? 'Opening Balance (Initial Amount Vendor Owes Us)'
+        : 'Opening Balance (Initial Amount We Owe)',
+      debit: vDebit,
+      credit: vCredit,
+      amount: normalizedOb,
+      createdAt: savedVendor.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+    updatedVendorLedger = [vOpenEntry, ...updatedVendorLedger];
+  }
+
+  // Sync linked Customer & Customer Opening Balance ledger entry if counterparty exists
+  let updatedCustomers = currentCustomers;
+  let updatedCustomerLedger = currentCustomerLedger;
+  const deletedCustomerLedgerIds: string[] = [];
+  let syncedCustomer: Customer | undefined = undefined;
+
+  if (matchedCustomer) {
+    const mirroredCustOb = normalizedOb === 0 ? 0 : -normalizedOb;
+    syncedCustomer = {
+      ...matchedCustomer,
+      openingBalance: mirroredCustOb,
+      openingBalanceDate: openDate,
+      linkedVendorId: savedVendor.id,
+      updatedAt: nowIso,
+    };
+    updatedCustomers = currentCustomers.map(c => (c.id === syncedCustomer!.id ? syncedCustomer! : c));
+
+    const cNameNorm = normalizeEntityName(syncedCustomer.name);
+    const matchedCustIds = new Set<string>([syncedCustomer.id, savedVendor.id]);
+    const canonicalCId = `CLE-OPEN-${syncedCustomer.id}`;
+
+    updatedCustomerLedger = deduplicateCustomerLedger(currentCustomerLedger).filter(e => {
+      if (e.type !== 'opening_balance') return true;
+      const isForThisCust =
+        (e.customerId && matchedCustIds.has(e.customerId)) ||
+        (cNameNorm && e.customerName && normalizeEntityName(e.customerName) === cNameNorm) ||
+        (vNameNorm && e.customerName && normalizeEntityName(e.customerName) === vNameNorm);
+      if (!isForThisCust) return true;
+      if (mirroredCustOb !== 0 && e.id === canonicalCId) return false; // replaced below
+      deletedCustomerLedgerIds.push(e.id);
+      return false;
+    });
+
+    if (mirroredCustOb !== 0) {
+      const cDebit = mirroredCustOb > 0 ? mirroredCustOb : 0;
+      const cCredit = mirroredCustOb < 0 ? Math.abs(mirroredCustOb) : 0;
+      const cOpenEntry: CustomerLedgerEntry = {
+        id: canonicalCId,
+        customerId: syncedCustomer.id,
+        customerName: syncedCustomer.name,
+        date: openDate,
+        type: 'opening_balance',
+        entryCode: 'Opening Bal',
+        description: `Opening balance brought forward (${cDebit > 0 ? 'Vendor Owes Us' : 'We Owe Vendor'})`,
+        debit: cDebit,
+        credit: cCredit,
+        amount: mirroredCustOb,
+        createdAt: syncedCustomer.createdAt || nowIso,
+        updatedAt: nowIso,
+      };
+      updatedCustomerLedger = [cOpenEntry, ...updatedCustomerLedger];
+    }
+
+    saveStoredCustomers(updatedCustomers);
+    saveStoredCustomerLedger(updatedCustomerLedger);
+  }
+
+  saveStoredVendors(updatedVendors);
+  saveStoredVendorLedgerEntries(updatedVendorLedger);
+  flushPendingStorageWrites();
+
+  return {
+    updatedVendors,
+    updatedVendorLedger,
+    updatedCustomers,
+    updatedCustomerLedger,
+    deletedVendorLedgerIds,
+    deletedCustomerLedgerIds,
+    savedVendor,
+    syncedCustomer,
+  };
+}
+
+/**
+ * Saves a Customer/Company profile and synchronizes its canonical opening balance (amount, sign, date, time)
+ * to customer_ledger and any linked/matching Vendor account + vendor_ledger.
+ */
+export function saveCustomerAndSyncCounterparty(
+  customerData: Partial<Customer>,
+  currentCustomers: Customer[],
+  currentCustomerLedger: CustomerLedgerEntry[],
+  currentVendors: Vendor[],
+  currentVendorLedger: VendorLedgerEntry[]
+): {
+  updatedCustomers: Customer[];
+  updatedCustomerLedger: CustomerLedgerEntry[];
+  updatedVendors: Vendor[];
+  updatedVendorLedger: VendorLedgerEntry[];
+  deletedCustomerLedgerIds: string[];
+  deletedVendorLedgerIds: string[];
+  savedCustomer: Customer;
+  syncedVendor?: Vendor;
+} {
+  const nowIso = new Date().toISOString();
+  const baseCustomers = saveCustomer(customerData, currentCustomers);
+  const targetId = customerData.id || baseCustomers[0]?.id;
+  const savedCustomerRaw = baseCustomers.find(c => c.id === targetId) || baseCustomers[0];
+
+  const matchedVendor = findMatchingVendorForCustomer(savedCustomerRaw, currentVendors);
+  const normalizedOb = Number(savedCustomerRaw.openingBalance) || 0;
+  const openDate = savedCustomerRaw.openingBalanceDate || savedCustomerRaw.createdAt || nowIso;
+
+  const savedCustomer: Customer = {
+    ...savedCustomerRaw,
+    openingBalance: normalizedOb,
+    openingBalanceDate: openDate,
+    linkedVendorId: matchedVendor ? matchedVendor.id : savedCustomerRaw.linkedVendorId,
+    updatedAt: nowIso,
+  };
+
+  const updatedCustomers = baseCustomers.map(c => (c.id === savedCustomer.id ? savedCustomer : c));
+
+  const cNameNorm = normalizeEntityName(savedCustomer.name);
+  const matchedCustIds = new Set<string>([savedCustomer.id]);
+  if (savedCustomer.linkedVendorId) matchedCustIds.add(savedCustomer.linkedVendorId);
+  if (matchedVendor?.id) matchedCustIds.add(matchedVendor.id);
+
+  const deletedCustomerLedgerIds: string[] = [];
+  const canonicalCId = `CLE-OPEN-${savedCustomer.id}`;
+
+  let updatedCustomerLedger = deduplicateCustomerLedger(currentCustomerLedger).filter(e => {
+    if (e.type !== 'opening_balance') return true;
+    const isForThisCust =
+      (e.customerId && matchedCustIds.has(e.customerId)) ||
+      (cNameNorm && e.customerName && normalizeEntityName(e.customerName) === cNameNorm);
+    if (!isForThisCust) return true;
+    if (normalizedOb !== 0 && e.id === canonicalCId) return false;
+    deletedCustomerLedgerIds.push(e.id);
+    return false;
+  });
+
+  if (normalizedOb !== 0) {
+    const cDebit = normalizedOb > 0 ? normalizedOb : 0;
+    const cCredit = normalizedOb < 0 ? Math.abs(normalizedOb) : 0;
+    const cOpenEntry: CustomerLedgerEntry = {
+      id: canonicalCId,
+      customerId: savedCustomer.id,
+      customerName: savedCustomer.name,
+      date: openDate,
+      type: 'opening_balance',
+      entryCode: 'Opening Bal',
+      description: matchedVendor
+        ? `Opening balance brought forward (${cDebit > 0 ? 'Vendor Owes Us' : 'We Owe Vendor'})`
+        : 'Opening balance brought forward',
+      debit: cDebit,
+      credit: cCredit,
+      amount: normalizedOb,
+      createdAt: savedCustomer.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+    updatedCustomerLedger = [cOpenEntry, ...updatedCustomerLedger];
+  }
+
+  let updatedVendors = currentVendors;
+  let updatedVendorLedger = currentVendorLedger;
+  const deletedVendorLedgerIds: string[] = [];
+  let syncedVendor: Vendor | undefined = undefined;
+
+  if (matchedVendor) {
+    const mirroredVendOb = normalizedOb === 0 ? 0 : -normalizedOb;
+    syncedVendor = {
+      ...matchedVendor,
+      openingBalance: mirroredVendOb,
+      openingBalanceDate: openDate,
+      linkedCustomerId: savedCustomer.id,
+      updatedAt: nowIso,
+    };
+    updatedVendors = currentVendors.map(v => (v.id === syncedVendor!.id ? syncedVendor! : v));
+
+    const vNameNorm = normalizeEntityName(syncedVendor.businessName);
+    const matchedVendIds = new Set<string>([syncedVendor.id, savedCustomer.id]);
+    const canonicalVId = `VLE-OPEN-${syncedVendor.id}`;
+
+    updatedVendorLedger = deduplicateVendorLedger(currentVendorLedger).filter(e => {
+      if (e.type !== 'opening_balance') return true;
+      const isForThisVend =
+        (e.vendorId && matchedVendIds.has(e.vendorId)) ||
+        (vNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === vNameNorm) ||
+        (cNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === cNameNorm);
+      if (!isForThisVend) return true;
+      if (mirroredVendOb !== 0 && e.id === canonicalVId) return false;
+      deletedVendorLedgerIds.push(e.id);
+      return false;
+    });
+
+    if (mirroredVendOb !== 0) {
+      const vCredit = mirroredVendOb > 0 ? mirroredVendOb : 0;
+      const vDebit = mirroredVendOb < 0 ? Math.abs(mirroredVendOb) : 0;
+      const vOpenEntry: VendorLedgerEntry = {
+        id: canonicalVId,
+        vendorId: syncedVendor.id,
+        vendorName: syncedVendor.businessName,
+        date: openDate,
+        type: 'opening_balance',
+        entryCode: 'Opening',
+        description: mirroredVendOb < 0
+          ? 'Opening Balance (Initial Amount Vendor Owes Us)'
+          : 'Opening Balance (Initial Amount We Owe)',
+        debit: vDebit,
+        credit: vCredit,
+        amount: mirroredVendOb,
+        createdAt: syncedVendor.createdAt || nowIso,
+        updatedAt: nowIso,
+      };
+      updatedVendorLedger = [vOpenEntry, ...updatedVendorLedger];
+    }
+
+    saveStoredVendors(updatedVendors);
+    saveStoredVendorLedgerEntries(updatedVendorLedger);
+  }
+
+  saveStoredCustomers(updatedCustomers);
+  saveStoredCustomerLedger(updatedCustomerLedger);
+  flushPendingStorageWrites();
+
+  return {
+    updatedCustomers,
+    updatedCustomerLedger,
+    updatedVendors,
+    updatedVendorLedger,
+    deletedCustomerLedgerIds,
+    deletedVendorLedgerIds,
+    savedCustomer,
+    syncedVendor,
+  };
 }
 
 /**
@@ -2483,16 +2857,21 @@ export function calculateVendorBalance(
     (vNameNorm && e.vendorName && (normalizeEntityName(e.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(e.vendorName) === cNameNorm)))
   );
 
-  let openBalFromLedger: number | null = null;
+  let openEntryChosen: VendorLedgerEntry | null = null;
+  let openEntryTime = -1;
   let ledgerDebits = 0;
   let ledgerCredits = 0;
 
   for (const entry of vendorEntries) {
     const eType = (entry.type as string) === 'credit' ? 'purchase' : ((entry.type as string) === 'debit' ? 'cash_sent' : entry.type);
     if (eType === 'opening_balance') {
-      const c = safeFinancialNumber(entry.credit) || (Number(entry.amount) > 0 ? safeFinancialNumber(entry.amount) : 0);
-      const d = safeFinancialNumber(entry.debit) || (Number(entry.amount) < 0 ? Math.abs(safeFinancialNumber(entry.amount)) : 0);
-      openBalFromLedger = subtractFinancial(c, d);
+      const isCanonical = Boolean(entry.id?.startsWith('VLE-OPEN-'));
+      const ts = parseDateTimestamp(entry.updatedAt || entry.createdAt || entry.date || '');
+      const prevCanonical = Boolean(openEntryChosen?.id?.startsWith('VLE-OPEN-'));
+      if (!openEntryChosen || (isCanonical && !prevCanonical) || (isCanonical === prevCanonical && ts >= openEntryTime)) {
+        openEntryChosen = entry;
+        openEntryTime = ts;
+      }
     } else if (eType === 'cash_sent') {
       ledgerDebits = addFinancial(ledgerDebits, entry.amount ?? entry.debit ?? 0);
     } else if (eType === 'cash_received') {
@@ -2527,6 +2906,13 @@ export function calculateVendorBalance(
         }
       }
     }
+  }
+
+  let openBalFromLedger: number | null = null;
+  if (openEntryChosen) {
+    const c = safeFinancialNumber(openEntryChosen.credit) || (Number(openEntryChosen.amount) > 0 ? safeFinancialNumber(openEntryChosen.amount) : 0);
+    const d = safeFinancialNumber(openEntryChosen.debit) || (Number(openEntryChosen.amount) < 0 ? Math.abs(safeFinancialNumber(openEntryChosen.amount)) : 0);
+    openBalFromLedger = subtractFinancial(c, d);
   }
 
   const effectiveOpeningBalance = openBalFromLedger !== null ? openBalFromLedger : safeFinancialNumber(vendor?.openingBalance, 0);
@@ -2724,7 +3110,8 @@ export function getVendorFullLedger(
   );
 
   // 1. Opening Balance row
-  const openEntry = vEntries.find(e => e.type === 'opening_balance');
+  const vOpenEntries = vEntries.filter(e => e.type === 'opening_balance');
+  const openEntry = vOpenEntries.find(e => e.id?.startsWith('VLE-OPEN-')) || vOpenEntries[0];
   let openDebit = 0;
   let openCredit = 0;
   let openDate = vendor.openingBalanceDate || vendor.createdAt || new Date(Date.now() - 365 * 86400000).toISOString();
@@ -2739,7 +3126,7 @@ export function getVendorFullLedger(
     else if (rawOpening < 0) openDebit = Math.abs(rawOpening);
   }
 
-  if (openDebit > 0 || openCredit > 0 || (vendor.openingBalance && vendor.openingBalance !== 0)) {
+  if (openDebit > 0 || openCredit > 0) {
     rawRows.push({
       id: openEntry?.id || `open-${vendor.id}`,
       sourceType: 'opening_balance',

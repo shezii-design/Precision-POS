@@ -90,6 +90,7 @@ interface CustomerDetailsPageProps {
     entryId?: string
   ) => void;
   onDeletePaymentEntry?: (entryId: string) => void;
+  onSaveCustomerProfile?: (customerData: Partial<Customer>) => void;
 }
 
 export const CustomerDetailsPage: React.FC<CustomerDetailsPageProps> = ({
@@ -111,6 +112,7 @@ export const CustomerDetailsPage: React.FC<CustomerDetailsPageProps> = ({
   onEditSale,
   onSavePayment,
   onDeletePaymentEntry,
+  onSaveCustomerProfile,
 }) => {
   const isCompany = customer.type === 'company';
   const [activeTab, setActiveTab] = useState<'ledger' | 'demand' | 'invoices'>(
@@ -361,6 +363,10 @@ export const CustomerDetailsPage: React.FC<CustomerDetailsPageProps> = ({
   // Handle Save Customer Profile
   const handleSaveCustomerProfile = (customerData: Partial<Customer>) => {
     if (typeof window !== 'undefined' && !window.navigator.onLine) { alert('Offline Mode (Read-Only)\nCannot perform write/edit actions while offline.'); return; }
+    if (onSaveCustomerProfile) {
+      onSaveCustomerProfile({ ...customerData, id: currentCustomer.id });
+      return;
+    }
     const updated = saveCustomer({ ...customerData, id: currentCustomer.id }, allCustomers);
     onUpdateCustomers(updated);
   };
@@ -1520,15 +1526,30 @@ export const CustomerDetailsPage: React.FC<CustomerDetailsPageProps> = ({
         />
       )}
 
-      {showEditCustomerModal && (
-        <CustomerFormModal
-          isOpen={showEditCustomerModal}
-          onClose={() => setShowEditCustomerModal(false)}
-          customer={currentCustomer}
-          defaultType={currentCustomer.type || 'customer'}
-          onSaveCustomer={handleSaveCustomerProfile}
-        />
-      )}
+      {showEditCustomerModal && (() => {
+        const openRow = ledgerRows.find(r => r.sourceType === 'opening_balance');
+        const resolvedOb = openRow
+          ? (Number(openRow.debit) || 0) - (Number(openRow.credit) || 0)
+          : (currentCustomer.openingBalance !== undefined && Number(currentCustomer.openingBalance) !== 0
+              ? Number(currentCustomer.openingBalance)
+              : (matchingVendor ? -Number(matchingVendor.openingBalance || 0) : 0));
+        const resolvedDate = openRow?.date || currentCustomer.openingBalanceDate || matchingVendor?.openingBalanceDate || currentCustomer.createdAt;
+        const customerForModal: Customer = {
+          ...currentCustomer,
+          openingBalance: resolvedOb,
+          openingBalanceDate: resolvedDate,
+          linkedVendorId: currentCustomer.linkedVendorId || matchingVendor?.id,
+        };
+        return (
+          <CustomerFormModal
+            isOpen={showEditCustomerModal}
+            onClose={() => setShowEditCustomerModal(false)}
+            customer={customerForModal}
+            defaultType={currentCustomer.type || 'customer'}
+            onSaveCustomer={handleSaveCustomerProfile}
+          />
+        );
+      })()}
 
       {showPrintModal && (
         <CustomerLedgerPrintModal
