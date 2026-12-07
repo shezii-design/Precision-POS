@@ -64,6 +64,7 @@ import {
   deleteCustomerPaymentAndUpdateAll,
   recordCustomerReturnAndUpdateInventory,
   deleteCustomerReturnAndUpdateAll,
+  fixLegacyCreditSaleReturns,
   recordVendorReturnAndUpdateInventory,
   deleteVendorReturnAndUpdateAll,
   recordQuotation,
@@ -1707,6 +1708,28 @@ export default function App() {
     showToast('Customer Return Deleted', 'Inventory & Ledger Restored');
   };
 
+  const handleFixLegacyCreditReturns = () => {
+    if (!isOnline) { showToast('Offline Mode (Read-Only)', 'Cannot perform write/edit actions while offline.'); return; }
+    const res = fixLegacyCreditSaleReturns(
+      customerReturns,
+      sales,
+      customerLedger,
+      ledgerEntries
+    );
+    if (res.fixedCount === 0) {
+      showToast('No Legacy Credit Returns Found', 'All credit-sale returns are already settled cleanly.');
+      return;
+    }
+    setCustomerReturns(res.updatedReturns);
+    setCustomerLedger(res.updatedCustomerLedger);
+    setLedgerEntries(res.updatedVendorLedger);
+    setSales(res.updatedSales);
+    showToast(
+      `Fixed ${res.fixedCount} Legacy Credit Return${res.fixedCount === 1 ? '' : 's'}`,
+      'Converted to Khata Credit and removed unbacked cash refund entries'
+    );
+  };
+
   const handleSaveVendorReturn = (returnDoc: VendorReturn) => {
     if (!isOnline) { showToast('Offline Mode (Read-Only)', 'Cannot perform write/edit actions while offline.', ); return; }
     if (editingVendorReturn) {
@@ -2876,8 +2899,11 @@ export default function App() {
             products={products}
             customers={customers}
             vendors={vendors}
-        sales={sales}
+            sales={sales}
             purchases={purchases}
+            customerLedger={customerLedger}
+            vendorLedger={ledgerEntries}
+            onFixLegacyCreditReturns={isActionAllowed(currentEmployee, 'canProcessReturns') ? handleFixLegacyCreditReturns : undefined}
             onOpenCustomerReturnModal={isActionAllowed(currentEmployee, 'canProcessReturns') ? handleOpenCustomerReturnModal : undefined}
             onOpenVendorReturnModal={isActionAllowed(currentEmployee, 'canProcessReturns') ? handleOpenVendorReturnModal : undefined}
             onViewVoucher={handleViewReturnVoucher}

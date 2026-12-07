@@ -1149,6 +1149,41 @@ export function parseDateTimestamp(dateStr?: string): number {
 }
 
 /**
+ * Checks whether an invoice/sale linked to a customer return had zero cash ever received
+ * (i.e. 100% credit sale with no checkout cash and no payments recorded against the sale).
+ */
+export function isUnpaidCreditSaleForReturn(
+  cr: CustomerReturn,
+  salesList: Sale[],
+  customerEntries: CustomerLedgerEntry[] = [],
+  vendorEntries: VendorLedgerEntry[] = []
+): boolean {
+  if (!cr.saleId) return false;
+  const linkedSale = salesList.find(s => isMatchingSaleId(s, cr.saleId));
+  if (!linkedSale) return false;
+
+  const netSaleReceived = Math.max(0, subtractFinancial(linkedSale.amountReceived || 0, linkedSale.changeGiven || 0));
+  const directCustPaid = customerEntries
+    .filter(e =>
+      (e.referenceId === linkedSale.id || e.billNumber === linkedSale.id) &&
+      (e.type === 'payment_received' || (e.type as string) === 'credit') &&
+      !e.id?.startsWith('CLE-CR-') &&
+      !e.id?.startsWith('CLE-VR-')
+    )
+    .reduce((acc, e) => addFinancial(acc, e.amount ?? e.credit ?? 0), 0);
+  const directVendPaid = vendorEntries
+    .filter(e =>
+      (e.referenceId === linkedSale.id || e.billNumber === linkedSale.id) &&
+      (e.type === 'cash_received' || (e.type as string) === 'credit') &&
+      !e.id?.startsWith('VLE-CR-') &&
+      !e.id?.startsWith('VLE-VR-')
+    )
+    .reduce((acc, e) => addFinancial(acc, e.amount ?? e.credit ?? 0), 0);
+
+  return netSaleReceived <= 0 && directCustPaid <= 0 && directVendPaid <= 0;
+}
+
+/**
  * Calculates current net balance that a customer owes us in PKR:
  * Balance Customer Owes Us =
  *   Opening Balance (Debit if positive, Credit if negative)
@@ -1312,11 +1347,11 @@ export function calculateCustomerNetBalance(
     if (matchesCustReturn) {
       const isCash = cr.refundMethod === 'cash_refund' || cr.refundMethod === 'bank_refund' || (cr as any).refundMethod === 'cash';
       if ((cr.totalRefundAmount || 0) > 0) {
-        const hasCreditEntry = customerEntries.some(ce => ce.id === `CLE-CR-${cr.id}` || (ce.referenceId === cr.id && !ce.id?.includes('PAY') && (ce.credit === cr.totalRefundAmount || ce.type === 'payment_received')));
+        const hasCreditEntry = customerEntries.some(ce => ce.id === `CLE-CR-${cr.id}` || (ce.referenceId === cr.id && !ce.id?.includes('PAY') && ce.type !== 'cash_refund' && (ce.credit === cr.totalRefundAmount || ce.type === 'payment_received')));
         if (!hasCreditEntry) {
           ledgerCredits = addFinancial(ledgerCredits, cr.totalRefundAmount);
         }
-        if (isCash) {
+        if (isCash && !isUnpaidCreditSaleForReturn(cr, sales, customerEntries, vEntries)) {
           const hasPayEntry = customerEntries.some(ce => ce.id === `CLE-CR-PAY-${cr.id}` || (ce.referenceId === cr.id && (ce.type === 'cash_refund' || ce.debit === cr.totalRefundAmount)));
           if (!hasPayEntry) {
             ledgerDebits = addFinancial(ledgerDebits, cr.totalRefundAmount);
@@ -1727,8 +1762,8 @@ export function computeCustomerLedgerRows(
       });
     }
 
-    // Check if Cash Refund Paid row is in rows (when cash settled)
-    if (isCashSettled) {
+    // Check if Cash Refund Paid row is in rows (when cash settled and NOT an unpaid credit sale)
+    if (isCashSettled && !isUnpaidCreditSaleForReturn(cr, sales, directEntries, matchingVendorEntries)) {
       const hasPayRow = rows.some(r => 
         r.id === `CLE-CR-PAY-${cr.id}` || 
         r.id === `pay-cr-${cr.id}` ||
@@ -2603,7 +2638,7 @@ export function calculateVendorBalance(
     }
 
     const isCash = cr.refundMethod === 'cash_refund' || cr.refundMethod === 'bank_refund' || (cr as any).refundMethod === 'cash';
-    if (isCash) {
+    if (isCash && !isUnpaidCreditSaleForReturn(cr, sales, custEntries, vendorEntries)) {
       const hasPayInVend = vendorEntries.some(ve =>
         ve.id === `VLE-CR-PAY-${cr.id}` ||
         (ve.referenceId === cr.id && (ve.id?.includes('PAY') || ve.type === 'cash_sent') && Number(ve.debit ?? ve.amount ?? 0) === refundAmt)
@@ -3050,7 +3085,7 @@ export function getVendorFullLedger(
     }
 
     // Check if Cash Refund Paid row (cash paid back to counterparty) is in rawRows
-    if (isCashSettled) {
+    if (isCashSettled && !isUnpaidCreditSaleForReturn(cr, sales, custEntries, vEntries)) {
       const hasPayRow = rawRows.some(r =>
         r.id === `VLE-CR-PAY-${cr.id}` ||
         r.id === `CLE-CR-PAY-${cr.id}` ||
@@ -4784,7 +4819,7 @@ export function recordCustomerReturnAndUpdateInventory(
   // 4. Customer Ledger entry for Credit Note
   let updatedLedger = [...currentLedger];
   if (returnDoc.customerId) {
-    const existingEntryIndex = updatedLedger.findIndex(e => e.referenceId === returnDoc.id && e.id !== `CLE-CR-PAY-${returnDoc.id}`);
+    const existingEntryIndex = updatedLedger.findIndex(e => (e.id === `CLE-CR-${returnDoc.id}` || (e.referenceId === returnDoc.id && !e.id?.includes('PAY') && e.type !== 'cash_refund')));
     const ledgerEntry: CustomerLedgerEntry = {
       id: `CLE-CR-${returnDoc.id}`,
       customerId: returnDoc.customerId,
@@ -4844,7 +4879,11 @@ export function recordCustomerReturnAndUpdateInventory(
         updatedLedger.push(cashRefundEntry);
       }
     } else {
-      updatedLedger = updatedLedger.filter(e => e.id !== `CLE-CR-PAY-${returnDoc.id}` && e.referenceId !== `PAY-${returnDoc.id}`);
+      updatedLedger = updatedLedger.filter(e =>
+        e.id !== `CLE-CR-PAY-${returnDoc.id}` &&
+        e.referenceId !== `PAY-${returnDoc.id}` &&
+        !(e.referenceId === returnDoc.id && e.type === 'cash_refund')
+      );
     }
   }
 
@@ -4922,7 +4961,10 @@ export function recordCustomerReturnAndUpdateInventory(
         updatedVendorLedger.push(vendorCashRefundEntry);
       }
     } else {
-      updatedVendorLedger = updatedVendorLedger.filter(e => e.id !== `VLE-CR-PAY-${returnDoc.id}`);
+      updatedVendorLedger = updatedVendorLedger.filter(e =>
+        e.id !== `VLE-CR-PAY-${returnDoc.id}` &&
+        !(e.referenceId === returnDoc.id && e.type === 'cash_sent')
+      );
     }
 
     saveStoredVendorLedger(updatedVendorLedger);
@@ -5084,6 +5126,120 @@ export function deleteCustomerReturnAndUpdateAll(
     updatedLedger,
     updatedSales,
     updatedVendorLedger: updatedVendorLedgerForDel,
+  };
+}
+
+/**
+ * Permanently repairs legacy Customer Returns that were linked to unpaid credit sales
+ * (zero cash received) but marked as cash_refund / bank_refund, converting them to khata_credit
+ * and removing any stale cash_refund ledger entries tied to those returns.
+ */
+export function fixLegacyCreditSaleReturns(
+  currentReturns: CustomerReturn[],
+  currentSales: Sale[],
+  currentCustomerLedger: CustomerLedgerEntry[],
+  currentVendorLedger: VendorLedgerEntry[]
+): {
+  fixedCount: number;
+  updatedReturns: CustomerReturn[];
+  updatedCustomerLedger: CustomerLedgerEntry[];
+  updatedVendorLedger: VendorLedgerEntry[];
+  updatedSales: Sale[];
+} {
+  const now = new Date().toISOString();
+  const affectedIds = new Set<string>();
+
+  const updatedReturns = currentReturns.map(cr => {
+    const isCashMethod =
+      cr.refundMethod === 'cash_refund' ||
+      cr.refundMethod === 'bank_refund' ||
+      (cr as any).refundMethod === 'cash';
+    const hasCashRefundLedgerEntry = currentCustomerLedger.some(
+      e => e.referenceId === cr.id && e.type === 'cash_refund'
+    );
+    if (
+      (isCashMethod || hasCashRefundLedgerEntry) &&
+      isUnpaidCreditSaleForReturn(cr, currentSales, currentCustomerLedger, currentVendorLedger)
+    ) {
+      affectedIds.add(cr.id);
+      if (isCashMethod) {
+        return {
+          ...cr,
+          refundMethod: 'khata_credit' as const,
+          updatedAt: now,
+        };
+      }
+    }
+    return cr;
+  });
+
+  if (affectedIds.size === 0) {
+    return {
+      fixedCount: 0,
+      updatedReturns: currentReturns,
+      updatedCustomerLedger: currentCustomerLedger,
+      updatedVendorLedger: currentVendorLedger,
+      updatedSales: currentSales,
+    };
+  }
+
+  let updatedCustomerLedger = currentCustomerLedger.filter(e => {
+    if (e.id && e.id.startsWith('CLE-CR-PAY-') && affectedIds.has(e.id.slice('CLE-CR-PAY-'.length))) return false;
+    if (e.referenceId && affectedIds.has(e.referenceId) && (e.type === 'cash_refund' || e.id?.includes('PAY'))) {
+      return false;
+    }
+    return true;
+  });
+
+  // Ensure each repaired customer return has its Credit Note entry present in customerLedger
+  for (const cr of updatedReturns) {
+    if (!affectedIds.has(cr.id) || !cr.customerId || (Number(cr.totalRefundAmount) || 0) <= 0) continue;
+    const hasCreditNote = updatedCustomerLedger.some(
+      e => e.id === `CLE-CR-${cr.id}` || (e.referenceId === cr.id && !e.id?.includes('PAY') && e.type !== 'cash_refund')
+    );
+    if (!hasCreditNote) {
+      updatedCustomerLedger.push({
+        id: `CLE-CR-${cr.id}`,
+        customerId: cr.customerId,
+        customerName: cr.customerName,
+        date: cr.date || now,
+        type: 'payment_received',
+        entryCode: cr.creditNoteNumber || 'Credit Note',
+        billNumber: cr.returnNumber,
+        referenceId: cr.id,
+        description: `Sales Return Credit Note #${cr.returnNumber} (${cr.items.map(it => `${it.productName} x${it.quantity}`).join(', ')})${cr.saleId ? ` [Ref: ${cr.saleId}]` : ''}`,
+        debit: 0,
+        credit: cr.totalRefundAmount,
+        amount: cr.totalRefundAmount,
+        receiptNumber: cr.creditNoteNumber || cr.returnNumber,
+        notes: cr.notes,
+        createdAt: cr.createdAt || now,
+        updatedAt: now,
+      });
+    }
+  }
+
+  const updatedVendorLedger = currentVendorLedger.filter(e => {
+    if (e.id && e.id.startsWith('VLE-CR-PAY-') && affectedIds.has(e.id.slice('VLE-CR-PAY-'.length))) return false;
+    if (e.referenceId && affectedIds.has(e.referenceId) && (e.type === 'cash_sent' || e.id?.includes('PAY'))) {
+      return false;
+    }
+    return true;
+  });
+
+  const updatedSales = syncSalesWithReturns(currentSales, updatedReturns);
+
+  saveStoredCustomerReturns(updatedReturns);
+  saveStoredCustomerLedger(updatedCustomerLedger);
+  saveStoredVendorLedger(updatedVendorLedger);
+  saveStoredSales(updatedSales);
+
+  return {
+    fixedCount: affectedIds.size,
+    updatedReturns,
+    updatedCustomerLedger,
+    updatedVendorLedger,
+    updatedSales,
   };
 }
 

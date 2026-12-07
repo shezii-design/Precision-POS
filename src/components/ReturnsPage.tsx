@@ -26,13 +26,16 @@ import {
 } from 'lucide-react';
 import { 
   Customer, 
+  CustomerLedgerEntry,
   CustomerReturn, 
   Product, 
   Purchase, 
   Sale, 
   Vendor, 
+  VendorLedgerEntry,
   VendorReturn 
 } from '../types';
+import { isUnpaidCreditSaleForReturn } from '../services/storage';
 
 interface ReturnsPageProps {
   customerReturns: CustomerReturn[];
@@ -42,6 +45,9 @@ interface ReturnsPageProps {
   vendors: Vendor[];
   sales: Sale[];
   purchases: Purchase[];
+  customerLedger?: CustomerLedgerEntry[];
+  vendorLedger?: VendorLedgerEntry[];
+  onFixLegacyCreditReturns?: () => void;
   onOpenCustomerReturnModal?: (returnDoc?: CustomerReturn) => void;
   onOpenVendorReturnModal?: (returnDoc?: VendorReturn) => void;
   onViewVoucher: (returnDoc: CustomerReturn | VendorReturn, type: 'customer' | 'vendor') => void;
@@ -59,6 +65,9 @@ export const ReturnsPage: React.FC<ReturnsPageProps> = ({
   vendors,
   sales,
   purchases,
+  customerLedger = [],
+  vendorLedger = [],
+  onFixLegacyCreditReturns,
   onOpenCustomerReturnModal,
   onOpenVendorReturnModal,
   onViewVoucher,
@@ -244,6 +253,26 @@ export const ReturnsPage: React.FC<ReturnsPageProps> = ({
       totalItemsReturned,
     };
   }, [vendorReturns]);
+
+  const legacyCreditReturnIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const cr of customerReturns) {
+      const isCashMethod =
+        cr.refundMethod === 'cash_refund' ||
+        cr.refundMethod === 'bank_refund' ||
+        (cr as any).refundMethod === 'cash';
+      const hasCashRefundLedger = customerLedger.some(
+        e => e.referenceId === cr.id && e.type === 'cash_refund'
+      );
+      if (
+        (isCashMethod || hasCashRefundLedger) &&
+        isUnpaidCreditSaleForReturn(cr, sales, customerLedger, vendorLedger)
+      ) {
+        ids.add(cr.id);
+      }
+    }
+    return ids;
+  }, [customerReturns, sales, customerLedger, vendorLedger]);
 
   const handleDeleteConfirm = () => {
     if (!deleteConfirm) return;
@@ -572,6 +601,33 @@ export const ReturnsPage: React.FC<ReturnsPageProps> = ({
           )}
         </div>
 
+        {/* Legacy Credit-Sale Returns Repair Banner */}
+        {activeTab === 'customer' && legacyCreditReturnIds.size > 0 && (
+          <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <p className="text-xs font-black text-amber-950">
+                  {legacyCreditReturnIds.size} legacy return{legacyCreditReturnIds.size === 1 ? '' : 's'} linked to unpaid credit sales {legacyCreditReturnIds.size === 1 ? 'is' : 'are'} marked as Cash/Bank Refund
+                </p>
+                <p className="text-[11px] text-amber-800 mt-0.5">
+                  No cash was received on those credit invoices. Convert them to Khata Credit Note so customer balances stay accurate.
+                </p>
+              </div>
+            </div>
+            {onFixLegacyCreditReturns && (
+              <button
+                type="button"
+                id="btn-fix-legacy-credit-returns"
+                onClick={onFixLegacyCreditReturns}
+                className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-black rounded-xl shadow-sm transition-colors shrink-0 cursor-pointer"
+              >
+                Convert All to Khata Credit
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Data Table Section */}
         {activeTab === 'customer' ? (
           /* CUSTOMER RETURNS TABLE */
@@ -704,6 +760,11 @@ export const ReturnsPage: React.FC<ReturnsPageProps> = ({
                             {ret.refundMethod === 'bank_refund' && '🏦 Bank Transfer'}
                             {ret.refundMethod === 'exchange' && '🔁 Exchange'}
                           </span>
+                          {legacyCreditReturnIds.has(ret.id) && (
+                            <div className="text-[10px] font-bold text-amber-700 mt-1">
+                              Credit Invoice (No Cash Recv)
+                            </div>
+                          )}
                         </td>
 
                         {/* Net Refund Amount */}

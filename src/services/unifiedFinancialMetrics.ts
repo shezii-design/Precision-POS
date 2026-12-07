@@ -36,7 +36,7 @@ import {
   divideFinancial,
 } from './financialMath';
 import { calculateSaleCogs } from './sales';
-import { calculateProductStockValue, calculateCustomerNetBalance, calculateVendorBalance } from './storage';
+import { calculateProductStockValue, calculateCustomerNetBalance, calculateVendorBalance, isUnpaidCreditSaleForReturn } from './storage';
 
 export const UNIFIED_EXPENSE_CATEGORIES: ExpenseCategory[] = [
   'Shop Rent',
@@ -242,12 +242,12 @@ export function calculateUnifiedMetrics(params: {
       salesReturnsAmount = addFinancial(salesReturnsAmount, refund);
       restockFeesCollected = addFinancial(restockFeesCollected, fee);
 
-      // Track cash refunds paid back to customer
+      // Track cash refunds paid back to customer (exclude returns on unpaid credit sales where no cash was received)
       const isCashRefund = r.refundMethod === 'cash_refund' || 
                            r.refundMethod === 'bank_refund' || 
                            (r as any).refundMethod === 'cash' || 
                            (r as any).settlementType === 'cash_refund';
-      if (isCashRefund) {
+      if (isCashRefund && !isUnpaidCreditSaleForReturn(r, sales)) {
         totalCashRefunds = addFinancial(totalCashRefunds, refund);
       }
 

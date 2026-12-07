@@ -134,10 +134,12 @@ export const CustomerReturnModal: React.FC<CustomerReturnModalProps> = ({
 
       if (initialSale) {
         setSaleId(initialSale.id);
-        const wasPaidOnSpot = initialSale.paymentType === 'cash' || 
-          initialSale.paymentStatus === 'paid' || 
-          (Number(initialSale.amountReceived) || 0) >= (Number(initialSale.totalAmount) || 0) ||
-          Number(initialSale.balanceDue) <= 0;
+        const amtRecv = Number(initialSale.amountReceived) || 0;
+        const wasPaidOnSpot = amtRecv > 0 && (
+          initialSale.paymentType === 'cash' ||
+          initialSale.paymentStatus === 'paid' ||
+          amtRecv >= (Number(initialSale.totalAmount) || 0)
+        );
 
         if (initialSale.customerId) {
           setSelectedCustomerId(initialSale.customerId);
@@ -288,10 +290,12 @@ export const CustomerReturnModal: React.FC<CustomerReturnModalProps> = ({
       setCustomerPhone(sale.customerPhone || '');
     }
 
-    const wasPaidOnSpot = sale.paymentType === 'cash' || 
-      sale.paymentStatus === 'paid' || 
-      (Number(sale.amountReceived) || 0) >= (Number(sale.totalAmount) || 0) ||
-      Number(sale.balanceDue) <= 0;
+    const amtRecv = Number(sale.amountReceived) || 0;
+    const wasPaidOnSpot = amtRecv > 0 && (
+      sale.paymentType === 'cash' ||
+      sale.paymentStatus === 'paid' ||
+      amtRecv >= (Number(sale.totalAmount) || 0)
+    );
     setRefundMethod(wasPaidOnSpot ? 'cash_refund' : 'khata_credit');
 
     if (sale.items && sale.items.length > 0) {
@@ -1012,6 +1016,11 @@ export const CustomerReturnModal: React.FC<CustomerReturnModalProps> = ({
                   {refundMethod === 'bank_refund' && 'Funds returned via bank transfer, settling customer balance back to 0.'}
                   {refundMethod === 'exchange' && 'Item replaced with alternate stock part.'}
                 </p>
+                {linkedSale && (Number(linkedSale.amountReceived) || 0) <= 0 && (refundMethod === 'cash_refund' || refundMethod === 'bank_refund') && (
+                  <p className="text-[10px] text-amber-700 font-bold mt-1 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1">
+                    Linked invoice had Rs. 0 received (credit sale). Choose Khata Credit unless cash was physically paid out.
+                  </p>
+                )}
               </div>
 
               {/* Restocking Fee / Handling Deduction */}
@@ -1109,7 +1118,7 @@ export const CustomerReturnModal: React.FC<CustomerReturnModalProps> = ({
               className="px-5 py-2 text-xs font-black text-white bg-red-600 hover:bg-red-700 active:bg-red-800 rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer"
             >
               <CheckCircle2 className="w-4 h-4" />
-              <span>{initialReturn ? 'Update Customer Return' : 'Record Return & Update Stock'}</span>
+              <span>{activeExisting ? 'Update Customer Return' : 'Record Return & Update Stock'}</span>
             </button>
           </div>
         </form>

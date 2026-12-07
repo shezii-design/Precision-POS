@@ -1138,23 +1138,45 @@ export async function executeCustomerReturnTransactionSupabase(
     }
 
     const refund = Number(returnRecord.totalRefundAmount) || 0;
+    const isCashSettled =
+      returnRecord.refundMethod === 'cash_refund' ||
+      returnRecord.refundMethod === 'bank_refund' ||
+      (returnRecord as any).refundMethod === 'cash';
     if (returnRecord.customerId && refund > 0) {
       await client.from('customer_ledger').upsert({
-        id: `cleg-ret-${Date.now()}-${returnRecord.id}`,
+        id: `CLE-CR-${returnRecord.id}`,
         customer_id: returnRecord.customerId,
         customer_name: returnRecord.customerName,
         date: returnRecord.date || new Date().toISOString(),
-        type: 'cash_refund',
-        entry_code: 'Refund',
-        bill_number: returnRecord.creditNoteNumber || returnRecord.id,
+        type: 'payment_received',
+        entry_code: returnRecord.creditNoteNumber || 'Credit Note',
+        bill_number: returnRecord.returnNumber || returnRecord.id,
         reference_id: returnRecord.id,
-        description: `Refund paid for return against invoice #${returnRecord.saleId}`,
-        debit: refund,
-        credit: 0,
+        description: `Sales Return Credit Note #${returnRecord.returnNumber || returnRecord.id}${returnRecord.saleId ? ` [Ref: ${returnRecord.saleId}]` : ''}`,
+        debit: 0,
+        credit: refund,
         amount: refund,
-        payment_method: returnRecord.refundMethod || 'Cash',
         created_at: new Date().toISOString(),
       }, { onConflict: 'id' });
+
+      if (isCashSettled) {
+        await client.from('customer_ledger').upsert({
+          id: `CLE-CR-PAY-${returnRecord.id}`,
+          customer_id: returnRecord.customerId,
+          customer_name: returnRecord.customerName,
+          date: returnRecord.date || new Date().toISOString(),
+          type: 'cash_refund',
+          entry_code: 'Cash Refund',
+          bill_number: returnRecord.returnNumber || returnRecord.id,
+          reference_id: returnRecord.id,
+          description: `Cash refund paid for return against invoice #${returnRecord.saleId || returnRecord.id}`,
+          debit: refund,
+          credit: 0,
+          amount: refund,
+          payment_method: returnRecord.refundMethod === 'bank_refund' ? 'Bank Transfer' : 'Cash',
+          created_at: new Date().toISOString(),
+        }, { onConflict: 'id' });
+      }
     }
 
     return { success: true, returnId: returnRecord.id };
