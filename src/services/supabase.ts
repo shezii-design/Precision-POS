@@ -674,17 +674,20 @@ export async function executeSaleTransactionSupabase(
   demandId?: string | null
 ): Promise<{ success: boolean; saleId?: string; error?: string }> {
   const saleItems = items || sale.items || [];
-  const isCreditSale = 
-    sale.paymentType === 'credit' || 
-    sale.paymentStatus === 'credit' || 
-    (typeof sale.paymentMethod === 'string' && sale.paymentMethod.toLowerCase() === 'credit') ||
-    (Number(sale.balanceDue) >= Number(sale.totalAmount) && Number(sale.totalAmount) > 0 && (Number(sale.amountReceived) || 0) <= 0);
+  const netReceived = Math.max(0, (Number(sale.amountReceived) || 0) - (Number(sale.changeGiven) || 0));
+  const isCreditSale =
+    netReceived <= 0 && (
+      sale.paymentType === 'credit' ||
+      sale.paymentStatus === 'credit' ||
+      (typeof sale.paymentMethod === 'string' && sale.paymentMethod.toLowerCase() === 'credit') ||
+      (Number(sale.balanceDue) >= Number(sale.totalAmount) && Number(sale.totalAmount) > 0)
+    );
 
-  const effectivePaidAmount = isCreditSale ? 0 : (Number(sale.amountReceived) || 0);
+  const effectivePaidAmount = isCreditSale ? 0 : netReceived;
   const effectiveBalanceDue = isCreditSale ? (Number(sale.netAmount !== undefined ? sale.netAmount : sale.totalAmount) || 0) : (Number(sale.balanceDue) || 0);
   const effectivePaymentType = isCreditSale ? 'credit' : (sale.paymentType || 'cash');
   const effectivePaymentStatus = isCreditSale ? 'credit' : (sale.paymentStatus || 'completed');
-  const effectivePaymentMethod = isCreditSale ? 'Credit' : (sale.paymentMethod || sale.paymentType || 'cash');
+  const effectivePaymentMethod = isCreditSale ? 'Credit' : (sale.paymentMethod && sale.paymentMethod.toLowerCase() !== 'credit' ? sale.paymentMethod : 'Cash');
 
   try {
     const { data, error } = await client.rpc('process_sale_transaction', {

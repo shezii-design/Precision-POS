@@ -134,12 +134,17 @@ export const CustomerReturnModal: React.FC<CustomerReturnModalProps> = ({
 
       if (initialSale) {
         setSaleId(initialSale.id);
+        const wasPaidOnSpot = initialSale.paymentType === 'cash' || 
+          initialSale.paymentStatus === 'paid' || 
+          (Number(initialSale.amountReceived) || 0) >= (Number(initialSale.totalAmount) || 0) ||
+          Number(initialSale.balanceDue) <= 0;
+
         if (initialSale.customerId) {
           setSelectedCustomerId(initialSale.customerId);
           setCustomerName(initialSale.customerName || '');
           setCustomerPhone(initialSale.customerPhone || '');
           setIsWalkIn(false);
-          setRefundMethod('khata_credit');
+          setRefundMethod(wasPaidOnSpot ? 'cash_refund' : 'khata_credit');
         } else {
           setSelectedCustomerId('walkin');
           setCustomerName(initialSale.customerName || 'Walk-in Counter Customer');
@@ -282,6 +287,12 @@ export const CustomerReturnModal: React.FC<CustomerReturnModalProps> = ({
       setCustomerName(sale.customerName);
       setCustomerPhone(sale.customerPhone || '');
     }
+
+    const wasPaidOnSpot = sale.paymentType === 'cash' || 
+      sale.paymentStatus === 'paid' || 
+      (Number(sale.amountReceived) || 0) >= (Number(sale.totalAmount) || 0) ||
+      Number(sale.balanceDue) <= 0;
+    setRefundMethod(wasPaidOnSpot ? 'cash_refund' : 'khata_credit');
 
     if (sale.items && sale.items.length > 0) {
       const eligibleItems: CustomerReturnItem[] = [];
@@ -990,15 +1001,15 @@ export const CustomerReturnModal: React.FC<CustomerReturnModalProps> = ({
                   onChange={(e) => setRefundMethod(e.target.value as CustomerRefundMethod)}
                   className="w-full h-10 px-3 text-xs font-bold bg-slate-200 border border-slate-300 rounded-xl focus:ring-2 focus:ring-red-500 focus:outline-none"
                 >
-                  <option value="khata_credit">💳 Credit Note (Deduct from Customer Khata)</option>
-                  <option value="cash_refund">💵 Cash Refund (Paid at Counter)</option>
-                  <option value="bank_refund">🏦 Bank Transfer Refund</option>
+                  <option value="cash_refund">💵 Cash Refund (Paid at Counter - Net Balance 0)</option>
+                  <option value="khata_credit">💳 Credit Note (Leave in Customer Khata / Balance)</option>
+                  <option value="bank_refund">🏦 Bank Transfer Refund (Net Balance 0)</option>
                   <option value="exchange">🔁 Exchange / Item Replacement</option>
                 </select>
                 <p className="text-[10px] text-slate-500 mt-1">
+                  {refundMethod === 'cash_refund' && 'Records Credit Note + Cash Refund Paid, settling customer balance back to 0.'}
                   {refundMethod === 'khata_credit' && 'Automatically credits customer ledger, reducing their receivable balance.'}
-                  {refundMethod === 'cash_refund' && 'Cash is given back to the customer directly at the sales counter.'}
-                  {refundMethod === 'bank_refund' && 'Funds returned to customer via Raast / Bank transfer.'}
+                  {refundMethod === 'bank_refund' && 'Funds returned via bank transfer, settling customer balance back to 0.'}
                   {refundMethod === 'exchange' && 'Item replaced with alternate stock part.'}
                 </p>
               </div>

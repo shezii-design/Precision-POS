@@ -15,26 +15,36 @@
     @page { margin: 1cm; size: A4 portrait; }
     body { margin: 0; background: white !important; }
 
-    /* Hide elements marked print:hidden or buttons/nav/header/footer */
-    .print\:hidden, button, nav, header, footer {
-      display: none !important;
+    body * {
+      visibility: hidden;
     }
 
-    /* Reset modal overlays and wrappers for clean printing */
-    .fixed, .fixed.inset-0 {
-      position: static !important;
+    #printable-invoice, #printable-invoice *,
+    #printable-purchase, #printable-purchase *,
+    #printable-purchase-bill, #printable-purchase-bill *,
+    #printable-po, #printable-po *,
+    #printable-label, #printable-label *,
+    #printable-voucher, #printable-voucher *,
+    #customer-ledger-print-modal, #customer-ledger-print-modal *,
+    #vendor-ledger-print-modal, #vendor-ledger-print-modal *,
+    #printable-demand-slip, #printable-demand-slip * {
+      visibility: visible !important;
+    }
+
+    #printable-invoice, #printable-purchase, #printable-purchase-bill, #printable-voucher, #printable-demand-slip {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 100%;
+      max-width: 100%;
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
       background: white !important;
-      padding: 0 !important;
-      margin: 0 !important;
+      box-shadow: none !important;
       overflow: visible !important;
       max-height: none !important;
-      box-shadow: none !important;
-      border: none !important;
-    }
-
-    /* Ensure content containers are fully visible and not clipped */
-    div, section, table, tr, td, th {
-      visibility: visible !important;
+      word-break: break-word;
     }
 
     #printable-label {

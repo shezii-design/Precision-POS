@@ -33,7 +33,9 @@ import {
   VendorLedgerEntry, 
   Product, 
   ComputedLedgerRow,
-  PurchaseOrder
+  PurchaseOrder,
+  Customer,
+  CustomerLedgerEntry
 } from '../types';
 import { 
   calculateVendorBalance, 
@@ -51,6 +53,8 @@ interface VendorDetailsPageProps {
   ledgerEntries: VendorLedgerEntry[];
   products: Product[];
   purchaseOrders?: PurchaseOrder[];
+  customers?: Customer[];
+  customerLedger?: CustomerLedgerEntry[];
   onBack: () => void;
   onOpenCashModal?: (vendorId: string, editingEntry?: VendorLedgerEntry | null, initialPurchaseId?: string, initialEntryType?: any, initialSaleId?: string) => void;
   onOpenPurchaseModal?: (vendorId: string, editingPurchase?: Purchase | null) => void;
@@ -74,6 +78,8 @@ export const VendorDetailsPage: React.FC<VendorDetailsPageProps> = ({
   ledgerEntries = [],
   products = [],
   purchaseOrders = [],
+  customers = [],
+  customerLedger = [],
   onBack,
   onOpenCashModal,
   onOpenPurchaseModal,
@@ -95,13 +101,13 @@ export const VendorDetailsPage: React.FC<VendorDetailsPageProps> = ({
 
   // Calculate dynamic balance we owe to this vendor
   const currentBalance = useMemo(() => {
-    return calculateVendorBalance(vendor.id, vendors, purchases, sales, ledgerEntries);
-  }, [vendor.id, vendors, purchases, sales, ledgerEntries]);
+    return calculateVendorBalance(vendor.id, vendors, purchases, sales, ledgerEntries, vendor.businessName, customers, customerLedger);
+  }, [vendor.id, vendor.businessName, vendors, purchases, sales, ledgerEntries, customers, customerLedger]);
 
   // Compute full chronological ledger with running balance
   const fullLedger = useMemo(() => {
-    return getVendorFullLedger(vendor.id, vendors, purchases, sales, ledgerEntries);
-  }, [vendor.id, vendors, purchases, sales, ledgerEntries]);
+    return getVendorFullLedger(vendor.id, vendors, purchases, sales, ledgerEntries, customers, customerLedger);
+  }, [vendor.id, vendors, purchases, sales, ledgerEntries, customers, customerLedger]);
 
   // Display rows according to chosen sort order
   const orderedLedger = useMemo(() => {

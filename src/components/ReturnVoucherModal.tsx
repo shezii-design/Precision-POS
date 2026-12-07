@@ -96,7 +96,7 @@ export const ReturnVoucherModal: React.FC<ReturnVoucherModalProps> = ({
         </div>
 
         {/* Printable Voucher Paper */}
-        <div className="p-6 sm:p-8 overflow-y-auto flex-1 bg-white text-slate-900" ref={printRef}>
+        <div id="printable-voucher" className="p-6 sm:p-8 overflow-y-auto flex-1 bg-white text-slate-900" ref={printRef}>
           {/* Company Branding Header */}
           <div className="border-b-2 border-slate-900 pb-4 flex flex-col sm:flex-row justify-between items-start gap-4">
             <div>

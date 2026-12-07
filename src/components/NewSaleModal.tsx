@@ -379,11 +379,14 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
         setDiscountType(editingSale.discountType || 'amount');
         setDiscountValue(editingSale.discountValue || editingSale.discountAmount || 0);
 
-        const isEditingCredit = 
-          editingSale.paymentType === 'credit' || 
-          editingSale.paymentStatus === 'credit' || 
-          (typeof editingSale.paymentMethod === 'string' && editingSale.paymentMethod.toLowerCase() === 'credit') ||
-          (Number(editingSale.balanceDue) >= Number(editingSale.totalAmount) && Number(editingSale.totalAmount) > 0 && (Number(editingSale.amountReceived) || 0) <= 0);
+        const netEditedReceived = Math.max(0, (Number(editingSale.amountReceived) || 0) - (Number(editingSale.changeGiven) || 0));
+        const isEditingCredit =
+          netEditedReceived <= 0 && (
+            editingSale.paymentType === 'credit' ||
+            editingSale.paymentStatus === 'credit' ||
+            (typeof editingSale.paymentMethod === 'string' && editingSale.paymentMethod.toLowerCase() === 'credit') ||
+            (Number(editingSale.balanceDue) >= Number(editingSale.totalAmount) && Number(editingSale.totalAmount) > 0)
+          );
 
         const isEditingPartial = !isEditingCredit && (
           editingSale.paymentType === 'partial' || 

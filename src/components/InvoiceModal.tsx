@@ -409,7 +409,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
         </div>
 
         {/* Printable Invoice Container */}
-        <div ref={printContainerRef} className="p-4 sm:p-8 space-y-5 sm:space-y-6 max-h-[80vh] overflow-y-auto print:max-h-none print:p-0 print:overflow-visible">
+        <div ref={printContainerRef} id="printable-invoice" className="p-4 sm:p-8 space-y-5 sm:space-y-6 max-h-[80vh] overflow-y-auto print:max-h-none print:p-0 print:overflow-visible">
           {/* Header */}
           <div className="flex flex-col sm:flex-row justify-between items-start gap-4 border-b-2 border-red-600 pb-5">
             <div>
@@ -556,6 +556,11 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                         <div contentEditable={isEditMode} suppressContentEditableWarning onBlur={(e) => handleEditChange(`item_name_${index}`, e.currentTarget.innerText)} className={`font-bold text-slate-900 text-sm outline-none px-1 -mx-1 rounded whitespace-pre-wrap ${isEditMode ? "hover:bg-slate-100 border-b border-dashed border-slate-400 cursor-text min-h-[24px]" : ""}`}>
                           {activeTab === 'original' ? item.productName : (edits[`item_name_${index}`] ?? displayName)}
                         </div>
+                        {activeTab === 'original' && item.brandName && (
+                          <div className="text-[11px] text-purple-700 font-semibold mt-0.5">
+                            Brand: <strong>{item.brandName}</strong>
+                          </div>
+                        )}
                         {item.typeName && (
                           <div className="text-[11px] text-slate-500 font-medium">
                             Type: {item.typeName}

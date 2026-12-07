@@ -20,7 +20,8 @@ import {
   recordCustomerPaymentAndUpdateAll, 
   updateCustomerPaymentAndUpdateAll, 
   saveCompanyMachineAndSyncInventory,
-  findMatchingVendorForCustomer
+  findMatchingVendorForCustomer,
+  normalizeEntityName
 } from '../services/storage';
 import { downloadCustomerLedgerPDF } from '../services/pdfReportGenerator';
 import { CustomerDetailsPage } from './CustomerDetailsPage';
@@ -141,7 +142,14 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
         vendorLedger
       );
       const linkedVendor = findMatchingVendorForCustomer(cust, vendors);
-      const custSales = safeSales.filter(s => s.customerId === cust.id || (s.customerName && s.customerName.toLowerCase() === (cust.name ? cust.name.toLowerCase() : '')));
+      const cNorm = normalizeEntityName(cust.name);
+      const vNorm = linkedVendor ? normalizeEntityName(linkedVendor.businessName) : '';
+      const custSales = safeSales.filter(s =>
+        s.customerId === cust.id ||
+        (linkedVendor && (s.vendorId === linkedVendor.id || s.customerId === linkedVendor.id)) ||
+        (cNorm && normalizeEntityName(s.customerName) === cNorm) ||
+        (vNorm && normalizeEntityName(s.vendorName) === vNorm)
+      );
       const machineCount = cust.machines?.length || 0;
       const totalDemandItems = cust.machines?.reduce((s, m) => s + (m.items?.length || 0), 0) || 0;
 
@@ -713,7 +721,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                       id={`btn-customer-card-pdf-${cust.id}`}
                       onClick={(e) => {
                         e.stopPropagation();
-                        const rows = computeCustomerLedgerRows(cust, safeSales, safeCustomerLedger);
+                        const rows = computeCustomerLedgerRows(cust, safeSales, safeCustomerLedger, vendors, purchases, vendorLedger);
                         downloadCustomerLedgerPDF(cust, rows, bal, 'Complete Ledger Statement');
                       }}
                       className="p-1.5 px-2 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-xl text-[11px] font-bold transition-colors flex items-center gap-1 cursor-pointer"

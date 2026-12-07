@@ -190,6 +190,7 @@ export const CustomerPaymentModal: React.FC<CustomerPaymentModalProps> = ({
 
     const entryData: Omit<CustomerLedgerEntry, 'id' | 'createdAt'> = {
       customerId: selectedCustomerId,
+      customerName: currentCustomer?.name,
       date: isoDateStr,
       type: entryType,
       entryCode: isPayment 

@@ -117,33 +117,94 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
       setReturnNumber(next.returnNumber);
       setDebitNoteNumber(next.debitNoteNumber);
       setDate(new Date().toISOString().split('T')[0]);
-      setSelectedVendorId('');
-      setVendorName('');
-      setPurchaseId('');
-      setSettlementMethod('debit_note');
-      setSettlementStatus('completed');
       setNotes('');
       setErrorMessage(null);
 
-      // Default with one empty item
-      setItems([
-        {
-          id: `item-${Date.now()}`,
-          productId: '',
-          internalId: '',
-          productName: '',
-          brandName: '',
-          typeName: '',
-          unit: 'Pcs',
-          quantity: 1,
-          unitCost: 0,
-          totalAmount: 0,
-          reason: 'Defective / Manufacturing Fault',
-          notes: '',
-        },
-      ]);
+      if (initialPurchase) {
+        setPurchaseId(initialPurchase.billNumber || initialPurchase.id);
+        setSelectedVendorId(initialPurchase.vendorId || '');
+        setVendorName(initialPurchase.vendorName || '');
+        const wasPaidOnSpot = (Number(initialPurchase.amountPaid) || 0) >= (Number(initialPurchase.totalAmount) || 0) ||
+          initialPurchase.paymentStatus === 'paid' ||
+          Number(initialPurchase.balanceDue) <= 0 ||
+          initialPurchase.paymentMethod === 'Cash';
+        setSettlementMethod(wasPaidOnSpot ? 'cash_refund' : 'debit_note');
+        setSettlementStatus('completed');
+
+        // Extract eligible items
+        const eligibleItems: VendorReturnItem[] = [];
+        (initialPurchase.items || []).forEach(pItem => {
+          const { purchasedQty, remainingQty } = calculatePurchaseItemReturnableQty(
+            initialPurchase,
+            pItem,
+            vendorReturns
+          );
+          if (remainingQty > 0) {
+            eligibleItems.push({
+              id: `vritem-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+              productId: pItem.productId,
+              internalId: pItem.internalId,
+              productName: pItem.productName,
+              brandName: pItem.brandName || '',
+              typeName: pItem.typeName || '',
+              unit: pItem.unit || 'Pcs',
+              quantity: remainingQty,
+              unitCost: pItem.unitPrice,
+              totalAmount: remainingQty * pItem.unitPrice,
+              reason: 'Defective / Manufacturing Fault',
+              notes: `Returned from Bill #${initialPurchase.billNumber || initialPurchase.id} (Eligible: ${remainingQty}/${purchasedQty})`,
+            });
+          }
+        });
+
+        if (eligibleItems.length > 0) {
+          setItems(eligibleItems);
+        } else {
+          setItems([
+            {
+              id: `item-${Date.now()}`,
+              productId: '',
+              internalId: '',
+              productName: '',
+              brandName: '',
+              typeName: '',
+              unit: 'Pcs',
+              quantity: 1,
+              unitCost: 0,
+              totalAmount: 0,
+              reason: 'Defective / Manufacturing Fault',
+              notes: '',
+            },
+          ]);
+          setErrorMessage(`All items from Bill #${initialPurchase.billNumber || initialPurchase.id} have already been fully returned.`);
+        }
+      } else {
+        setSelectedVendorId('');
+        setVendorName('');
+        setPurchaseId('');
+        setSettlementMethod('cash_refund');
+        setSettlementStatus('completed');
+
+        // Default with one empty item
+        setItems([
+          {
+            id: `item-${Date.now()}`,
+            productId: '',
+            internalId: '',
+            productName: '',
+            brandName: '',
+            typeName: '',
+            unit: 'Pcs',
+            quantity: 1,
+            unitCost: 0,
+            totalAmount: 0,
+            reason: 'Defective / Manufacturing Fault',
+            notes: '',
+          },
+        ]);
+      }
     }
-  }, [isOpen, activeExisting?.id]);
+  }, [isOpen, activeExisting?.id, initialPurchase?.id]);
 
   if (!isOpen) return null;
 
@@ -186,6 +247,12 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
     } else if (purchase.vendorName && !vendorName) {
       setVendorName(purchase.vendorName);
     }
+
+    const wasPaidOnSpot = (Number(purchase.amountPaid) || 0) >= (Number(purchase.totalAmount) || 0) ||
+      purchase.paymentStatus === 'paid' ||
+      Number(purchase.balanceDue) <= 0 ||
+      purchase.paymentMethod === 'Cash';
+    setSettlementMethod(wasPaidOnSpot ? 'cash_refund' : 'debit_note');
 
     if (purchase.items && purchase.items.length > 0) {
       const eligibleItems: VendorReturnItem[] = [];
@@ -867,15 +934,15 @@ export const VendorReturnModal: React.FC<VendorReturnModalProps> = ({
                   onChange={(e) => setSettlementMethod(e.target.value as VendorReturnSettlement)}
                   className="w-full h-10 px-3 text-xs font-bold bg-slate-200 border border-slate-300 rounded-xl focus:ring-2 focus:ring-red-500 focus:outline-none"
                 >
-                  <option value="debit_note">💳 Debit Note (Deduct from Vendor Payable Balance)</option>
-                  <option value="cash_refund">💵 Cash Refund Received from Supplier</option>
-                  <option value="bank_refund">🏦 Bank Transfer Received from Supplier</option>
+                  <option value="cash_refund">💵 Cash Refund Received from Supplier (Balance Settled to 0)</option>
+                  <option value="debit_note">💳 Debit Note (Leave as adjustment in Vendor Payable Balance)</option>
+                  <option value="bank_refund">🏦 Bank Transfer Received from Supplier (Balance Settled to 0)</option>
                   <option value="replacement_pending">⏳ Supplier Replacement Pending (Warranty Claim)</option>
                 </select>
                 <p className="text-[10px] text-slate-500 mt-1">
+                  {settlementMethod === 'cash_refund' && 'Records Debit Note + Cash Refund Received, settling vendor balance back to 0.'}
                   {settlementMethod === 'debit_note' && 'Directly debits the vendor ledger, reducing the amount we owe this supplier.'}
-                  {settlementMethod === 'cash_refund' && 'Supplier paid cash back for returned defective inventory.'}
-                  {settlementMethod === 'bank_refund' && 'Funds received in company bank account from supplier.'}
+                  {settlementMethod === 'bank_refund' && 'Funds received in company bank account from supplier, settling balance back to 0.'}
                   {settlementMethod === 'replacement_pending' && 'Supplier will send replacement units in the next shipment.'}
                 </p>
               </div>

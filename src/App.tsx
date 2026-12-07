@@ -99,7 +99,8 @@ import {
   saveStoredStockLogs,
   calculateProductStockValue,
   auditAndDetectStockDiscrepancies,
-  getStoredDiscrepancyLogs
+  getStoredDiscrepancyLogs,
+  normalizeEntityName
 } from './services/storage';
 import { 
   getStoredAuthState, 
@@ -990,12 +991,14 @@ export default function App() {
       showToast(`Sale ${newSale.id} Updated`, formatPKR(newSale.totalAmount));
     } else {
       const res = recordSaleAndUpdateInventory(newSale, products, sales, customers);
+      const finalizedSale = res.updatedSales[0] || newSale;
       setProducts(res.updatedProducts);
       setSales(res.updatedSales);
+      setVendors(res.updatedVendors);
       
       // BACKGROUND CHECK: Detect newly breached thresholds
       const newBreaches: {product: Product, eoq: number}[] = [];
-      newSale.items.forEach(saleItem => {
+      finalizedSale.items.forEach(saleItem => {
         const oldProd = products.find(p => p.id === saleItem.productId);
         const newProd = res.updatedProducts.find(p => p.id === saleItem.productId);
         if (oldProd && newProd) {
@@ -1026,7 +1029,7 @@ export default function App() {
         try {
           const client = getSupabaseClient(supabaseConfig);
           if (client) {
-            executeSaleTransactionSupabase(client, newSale)
+            executeSaleTransactionSupabase(client, finalizedSale)
               .then(rpcRes => {
                 if (rpcRes.success) {
                   console.info('Supabase ACID Sale Transaction committed:', rpcRes.saleId);
@@ -1045,21 +1048,21 @@ export default function App() {
 
       // If this sale fulfilled an active demand, update demand status to fulfilled and link sale ID
       if (activeDemandIdForSale) {
-        const res = updateDemandStatus(
+        const demandRes = updateDemandStatus(
           activeDemandIdForSale, 
           'fulfilled', 
-          { fulfilledSaleId: newSale.id, fulfilledAt: new Date().toISOString() }, 
+          { fulfilledSaleId: finalizedSale.id, fulfilledAt: new Date().toISOString() }, 
           demands
         );
-        setDemands(res.updatedDemands);
+        setDemands(demandRes.updatedDemands);
         setActiveDemandIdForSale(null);
       }
 
       setShowNewSaleModal(false);
       setEditingSaleForModal(null);
-      setActiveSaleForInvoice(newSale);
+      setActiveSaleForInvoice(finalizedSale);
       setShowInvoiceModal(true);
-      showToast(`Invoice ${newSale.id} Generated`, formatPKR(newSale.totalAmount));
+      showToast(`Invoice ${finalizedSale.id} Generated`, formatPKR(finalizedSale.totalAmount));
     }
   };
 
@@ -1159,19 +1162,62 @@ export default function App() {
     let updatedPurObj: Purchase | undefined;
     let updatedSaleObj: Sale | undefined;
 
-    // Check if this payment is being applied to a specific Sale to Vendor
+    // Check if this payment is being applied to a specific Sale
     let saleUpdated = false;
-    if (!entryId && entryData.type === 'cash_received' && entryData.referenceId) {
+    if (entryId) {
+      const existingEntry = ledgerEntries.find(e => e.id === entryId);
+      const oldAmt = existingEntry && existingEntry.type === 'cash_received' ? Number(existingEntry.credit ?? existingEntry.amount ?? 0) : 0;
+      const newAmt = entryData.type === 'cash_received' ? Number(entryData.credit ?? entryData.amount ?? 0) : 0;
+      const oldRef = existingEntry?.referenceId;
+      const newRef = entryData.referenceId;
+      if ((oldAmt > 0 && oldRef) || (newAmt > 0 && newRef)) {
+        const updatedSalesList = sales.map(s => {
+          let nextReceived = s.amountReceived || 0;
+          let touched = false;
+          if (oldAmt > 0 && oldRef && s.id === oldRef) {
+            nextReceived = Math.max(0, nextReceived - oldAmt);
+            touched = true;
+          }
+          if (newAmt > 0 && newRef && s.id === newRef) {
+            nextReceived = nextReceived + newAmt;
+            touched = true;
+          }
+          if (!touched) return s;
+          saleUpdated = true;
+          const totalToPay = s.netAmount !== undefined ? s.netAmount : s.totalAmount;
+          const newBalance = Math.max(0, totalToPay - nextReceived);
+          return {
+            ...s,
+            amountReceived: nextReceived,
+            balanceDue: newBalance,
+            netBalanceDue: newBalance,
+            paymentStatus: newBalance <= 0 ? ('paid' as const) : (nextReceived > 0 ? ('partial' as const) : ('credit' as const)),
+            paymentType: newBalance <= 0 ? ('cash' as const) : (nextReceived > 0 ? ('partial' as const) : ('credit' as const)),
+            paymentMethod: nextReceived > 0 ? (s.paymentMethod && s.paymentMethod.toLowerCase() !== 'credit' ? s.paymentMethod : (entryData.paymentMethod || 'Cash')) : 'Credit',
+            updatedAt: new Date().toISOString()
+          };
+        });
+        if (saleUpdated) {
+          setSales(updatedSalesList);
+          saveStoredSales(updatedSalesList);
+          updatedSaleObj = updatedSalesList.find(s => s.id === (newRef || oldRef));
+        }
+      }
+    } else if (entryData.type === 'cash_received' && entryData.referenceId) {
       const updatedSalesList = sales.map(s => {
-        if (s.id === entryData.referenceId && s.isVendorSale) {
+        if (s.id === entryData.referenceId) {
           saleUpdated = true;
           const newReceived = (s.amountReceived || 0) + Number(entryData.credit || entryData.amount || 0);
-          const newBalance = Math.max(0, (s.netAmount !== undefined ? s.netAmount : s.totalAmount) - newReceived);
+          const totalToPay = s.netAmount !== undefined ? s.netAmount : s.totalAmount;
+          const newBalance = Math.max(0, totalToPay - newReceived);
           return {
             ...s,
             amountReceived: newReceived,
             balanceDue: newBalance,
+            netBalanceDue: newBalance,
             paymentStatus: newBalance <= 0 ? ('paid' as const) : (newReceived > 0 ? ('partial' as const) : ('credit' as const)),
+            paymentType: newBalance <= 0 ? ('cash' as const) : (newReceived > 0 ? ('partial' as const) : ('credit' as const)),
+            paymentMethod: newReceived > 0 ? (s.paymentMethod && s.paymentMethod.toLowerCase() !== 'credit' ? s.paymentMethod : (entryData.paymentMethod || 'Cash')) : 'Credit',
             updatedAt: new Date().toISOString()
           };
         }
@@ -1585,6 +1631,11 @@ export default function App() {
       setCustomers(recorded.updatedCustomers);
       setCustomerLedger(recorded.updatedLedger);
       setSales(recorded.updatedSales);
+      if (recorded.updatedVendorLedger) {
+        setLedgerEntries(recorded.updatedVendorLedger);
+      } else if (rolledBack.updatedVendorLedger) {
+        setLedgerEntries(rolledBack.updatedVendorLedger);
+      }
       showToast(`Customer Return ${returnDoc.returnNumber} Updated`, `Credit Note: Rs. ${returnDoc.totalRefundAmount.toLocaleString()}`);
     } else {
       const res = recordCustomerReturnAndUpdateInventory(
@@ -1600,6 +1651,9 @@ export default function App() {
       setCustomers(res.updatedCustomers);
       setCustomerLedger(res.updatedLedger);
       setSales(res.updatedSales);
+      if (res.updatedVendorLedger) {
+        setLedgerEntries(res.updatedVendorLedger);
+      }
       showToast(`Customer Return ${returnDoc.returnNumber} Recorded`, `Credit Note: Rs. ${returnDoc.totalRefundAmount.toLocaleString()}`);
 
       // Trigger server-side ACID stored procedure on Supabase if connected
@@ -1647,6 +1701,9 @@ export default function App() {
     setCustomers(res.updatedCustomers);
     setCustomerLedger(res.updatedLedger);
     setSales(res.updatedSales);
+    if (res.updatedVendorLedger) {
+      setLedgerEntries(res.updatedVendorLedger);
+    }
     showToast('Customer Return Deleted', 'Inventory & Ledger Restored');
   };
 
@@ -1674,6 +1731,11 @@ export default function App() {
       setVendors(recorded.updatedVendors);
       setLedgerEntries(recorded.updatedLedger);
       setPurchases(recorded.updatedPurchases);
+      if (recorded.updatedCustomerLedger) {
+        setCustomerLedger(recorded.updatedCustomerLedger);
+      } else if (rolledBack.updatedCustomerLedger) {
+        setCustomerLedger(rolledBack.updatedCustomerLedger);
+      }
       showToast(`Vendor Return ${returnDoc.returnNumber} Updated`, `Debit Note: Rs. ${returnDoc.totalAmount.toLocaleString()}`);
     } else {
       const res = recordVendorReturnAndUpdateInventory(
@@ -1689,6 +1751,9 @@ export default function App() {
       setVendors(res.updatedVendors);
       setLedgerEntries(res.updatedLedger);
       setPurchases(res.updatedPurchases);
+      if (res.updatedCustomerLedger) {
+        setCustomerLedger(res.updatedCustomerLedger);
+      }
       showToast(`Vendor Return ${returnDoc.returnNumber} Recorded`, `Debit Note: Rs. ${returnDoc.totalAmount.toLocaleString()}`);
     }
 
@@ -1714,6 +1779,9 @@ export default function App() {
     setVendors(res.updatedVendors);
     setLedgerEntries(res.updatedLedger);
     setPurchases(res.updatedPurchases);
+    if (res.updatedCustomerLedger) {
+      setCustomerLedger(res.updatedCustomerLedger);
+    }
     showToast('Vendor Return Deleted', 'Inventory & Ledger Restored');
   };
 
@@ -2724,7 +2792,12 @@ export default function App() {
               if (sale.isVendorSale && sale.vendorId) {
                 handleOpenCashModal(sale.vendorId, null, undefined, 'cash_received', sale.id);
               } else {
-                const cust = customers.find(c => c.id === sale.customerId) || (sale.customerId ? { id: sale.customerId, name: sale.customerName || 'Customer', totalPurchases: sale.totalAmount } as Customer : null);
+                const sNameNorm = normalizeEntityName(sale.customerName);
+                const cust = customers.find(c =>
+                  c.id === sale.customerId ||
+                  (sale.vendorId && c.linkedVendorId === sale.vendorId) ||
+                  (sNameNorm && normalizeEntityName(c.name) === sNameNorm)
+                ) || (sale.customerId ? { id: sale.customerId, name: sale.customerName || 'Customer', totalPurchases: sale.totalAmount } as Customer : null);
                 handleOpenCustomerPaymentModal(cust, sale.id);
               }
             } : undefined}
@@ -2830,6 +2903,9 @@ export default function App() {
             products={products}
             sales={sales}
             customerLedger={customerLedger}
+            vendors={vendors}
+            purchases={purchases}
+            vendorLedger={ledgerEntries}
             onOpenNewSale={isActionAllowed(currentEmployee, 'canCreateSales') ? (cId, items) => handleOpenNewSale(cId, items) : undefined}
             onUpdateCustomers={setCustomers}
             onUpdateLedger={setCustomerLedger}
@@ -2848,11 +2924,13 @@ export default function App() {
             <VendorDetailsPage
               vendor={selectedVendorForDetails}
               vendors={vendors}
-        sales={sales}
+              sales={sales}
               purchases={purchases}
               ledgerEntries={ledgerEntries}
               products={products}
               purchaseOrders={purchaseOrders}
+              customers={customers}
+              customerLedger={customerLedger}
               onBack={handleBackFromVendorDetails}
               onOpenCashModal={isActionAllowed(currentEmployee, 'canRecordVendorPayments') ? handleOpenCashModal : undefined}
               onOpenPurchaseModal={isActionAllowed(currentEmployee, 'canCreatePurchases') ? handleOpenPurchaseModal : undefined}
@@ -2873,10 +2951,12 @@ export default function App() {
           ) : (
             <VendorsPage
               vendors={vendors}
-        sales={sales}
+              sales={sales}
               purchases={purchases}
               ledgerEntries={ledgerEntries}
               products={products}
+              customers={customers}
+              customerLedger={customerLedger}
               onSelectVendor={handleSelectVendor}
               onOpenAddVendorModal={isActionAllowed(currentEmployee, 'canManageVendors') ? handleOpenAddVendorModal : undefined}
               onOpenEditVendorModal={isActionAllowed(currentEmployee, 'canManageVendors') ? handleOpenEditVendorModal : undefined}
@@ -3818,7 +3898,12 @@ export default function App() {
           if (sale.isVendorSale && sale.vendorId) {
             handleOpenCashModal(sale.vendorId, null, undefined, 'cash_received', sale.id);
           } else {
-            const cust = customers.find(c => c.id === sale.customerId) || (sale.customerId ? { id: sale.customerId, name: sale.customerName || 'Customer', totalPurchases: sale.totalAmount } as Customer : null);
+            const sNameNorm = normalizeEntityName(sale.customerName);
+            const cust = customers.find(c =>
+              c.id === sale.customerId ||
+              (sale.vendorId && c.linkedVendorId === sale.vendorId) ||
+              (sNameNorm && normalizeEntityName(c.name) === sNameNorm)
+            ) || (sale.customerId ? { id: sale.customerId, name: sale.customerName || 'Customer', totalPurchases: sale.totalAmount } as Customer : null);
             handleOpenCustomerPaymentModal(cust, sale.id);
           }
         } : undefined}

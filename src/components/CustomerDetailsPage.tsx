@@ -24,7 +24,8 @@ import {
   recordCustomerPaymentAndUpdateAll, 
   updateCustomerPaymentAndUpdateAll, 
   deleteCustomerPaymentAndUpdateAll, 
-  saveCustomer
+  saveCustomer,
+  normalizeEntityName
 } from '../services/storage';
 import { CustomerPaymentModal } from './CustomerPaymentModal';
 import { CompanyMachineModal } from './CompanyMachineModal';
@@ -196,8 +197,15 @@ export const CustomerDetailsPage: React.FC<CustomerDetailsPageProps> = ({
 
   // Invoices for this customer
   const customerSales = useMemo(() => {
-    return sales.filter(s => s.customerId === currentCustomer.id || (s.customerName && s.customerName.toLowerCase() === currentCustomer.name.toLowerCase()));
-  }, [sales, currentCustomer]);
+    const cNorm = normalizeEntityName(currentCustomer.name);
+    const vNorm = matchingVendor ? normalizeEntityName(matchingVendor.businessName) : '';
+    return sales.filter(s =>
+      s.customerId === currentCustomer.id ||
+      (matchingVendor && (s.vendorId === matchingVendor.id || s.customerId === matchingVendor.id)) ||
+      (cNorm && normalizeEntityName(s.customerName) === cNorm) ||
+      (vNorm && normalizeEntityName(s.vendorName) === vNorm)
+    );
+  }, [sales, currentCustomer, matchingVendor]);
 
   // Machines list
   const machines = currentCustomer.machines || [];

@@ -572,7 +572,7 @@ export const VendorsPage: React.FC<VendorsPageProps> = ({
                         type="button"
                         id={`btn-card-download-pdf-${vendor.id}`}
                         onClick={() => {
-                          const vLedger = getVendorFullLedger(vendor.id, safeVendors, safePurchases, safeSales, safeLedgerEntries);
+                          const vLedger = getVendorFullLedger(vendor.id, safeVendors, safePurchases, safeSales, safeLedgerEntries, customers, customerLedger);
                           downloadVendorLedgerPDF(vendor, vLedger, balanceOwed, 'Complete Ledger Statement');
                         }}
                         className="px-2.5 py-1 rounded-lg border border-neutral-300 hover:bg-amber-50 text-neutral-800 text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer"

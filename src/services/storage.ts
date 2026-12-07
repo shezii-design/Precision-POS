@@ -817,6 +817,7 @@ export function recordSaleAndUpdateInventory(
   updatedProducts: Product[];
   updatedSales: Sale[];
   updatedCustomers: Customer[];
+  updatedVendors: Vendor[];
 } {
   const processedItems: SaleItem[] = [];
   let saleTotalCogs = 0;
@@ -929,7 +930,13 @@ export function recordSaleAndUpdateInventory(
   });
 
   // 2. Finalize sale object with calculated FIFO COGS and Profit
-  const isCredit = sale.paymentType === 'credit' || sale.paymentStatus === 'credit' || (typeof sale.paymentMethod === 'string' && sale.paymentMethod.toLowerCase() === 'credit');
+  const netReceived = Math.max(0, (Number(sale.amountReceived) || 0) - (Number(sale.changeGiven) || 0));
+  const isCredit = netReceived <= 0 && (
+    sale.paymentType === 'credit' ||
+    sale.paymentStatus === 'credit' ||
+    (typeof sale.paymentMethod === 'string' && sale.paymentMethod.toLowerCase() === 'credit') ||
+    (Number(sale.balanceDue) >= Number(sale.totalAmount) && Number(sale.totalAmount) > 0)
+  );
   const finalizedSale: Sale = {
     ...sale,
     amountReceived: isCredit ? 0 : sale.amountReceived,
@@ -1032,6 +1039,7 @@ export function recordSaleAndUpdateInventory(
     updatedProducts,
     updatedSales,
     updatedCustomers,
+    updatedVendors,
   };
 }
 
@@ -1042,6 +1050,7 @@ export function recordSaleAndUpdateInventory(
 export function deduplicateCustomerLedger(entries: CustomerLedgerEntry[]): CustomerLedgerEntry[] {
   if (!entries || !Array.isArray(entries)) return [];
   const seenIds = new Set<string>();
+  const seenSyncPayKeys = new Set<string>();
   const seenPaymentKeys = new Set<string>();
   const result: CustomerLedgerEntry[] = [];
 
@@ -1051,24 +1060,34 @@ export function deduplicateCustomerLedger(entries: CustomerLedgerEntry[]): Custo
 
     const isPayment = e.type === 'payment_received' || (e.type as string) === 'credit';
     const ref = (e.referenceId || e.billNumber || '').trim().toLowerCase();
-    const dateDay = (e.date || e.createdAt || '').split('T')[0];
     const amt = Number(e.amount ?? e.credit ?? 0);
+    const tsMs = new Date(e.createdAt || e.date || '').getTime();
+    const tsBucket = !isNaN(tsMs) && tsMs > 0 ? String(Math.floor(tsMs / 5000)) : (e.createdAt || e.date || '');
+    const receipt = (e.receiptNumber || '').trim().toLowerCase();
 
+    // Synthetic checkout sync rows (`cleg-pay-*`) should collapse duplicates referencing the same sale & amount
+    let syncPayKey = '';
+    if (isPayment && amt > 0 && e.id.startsWith('cleg-pay-') && ref) {
+      syncPayKey = `cleg-pay:${e.customerId}:${ref}:${amt}`;
+    }
+
+    // Manual/regular payment entries only deduplicate if timestamp falls in the exact same 5-second window
     let paymentKey = '';
-    if (isPayment && amt > 0) {
+    if (isPayment && amt > 0 && !e.id.startsWith('cleg-pay-') && !e.id.startsWith('CLE-CR-')) {
       if (ref) {
-        paymentKey = `cust-pay:${e.customerId}:${ref}:${amt}:${dateDay}`;
+        paymentKey = `cust-pay:${e.customerId}:${ref}:${amt}:${receipt}:${tsBucket}`;
       } else {
         const descKey = (e.description || e.entryCode || '').trim().toLowerCase();
-        paymentKey = `cust-pay:${e.customerId}:noref:${amt}:${dateDay}:${descKey}`;
+        paymentKey = `cust-pay:${e.customerId}:noref:${amt}:${receipt}:${tsBucket}:${descKey}`;
       }
     }
 
-    if (paymentKey && seenPaymentKeys.has(paymentKey)) {
+    if ((syncPayKey && seenSyncPayKeys.has(syncPayKey)) || (paymentKey && seenPaymentKeys.has(paymentKey))) {
       continue;
     }
 
     seenIds.add(e.id);
+    if (syncPayKey) seenSyncPayKeys.add(syncPayKey);
     if (paymentKey) seenPaymentKeys.add(paymentKey);
     result.push(e);
   }
@@ -1154,24 +1173,52 @@ export function calculateCustomerNetBalance(
   vendorLedger: VendorLedgerEntry[] = []
 ): number {
   if (!customerId && !customerName) return 0;
-  const cNameLower = customerName?.trim().toLowerCase();
+  const cNameNorm = normalizeEntityName(customerName);
 
   let matchingVendor: Vendor | undefined = undefined;
   if (customerId || customerName) {
     matchingVendor = findMatchingVendorForCustomer({ id: customerId, name: customerName || '' } as any, vendors);
   }
+  const vNameNorm = matchingVendor ? normalizeEntityName(matchingVendor.businessName) : '';
 
-  // 1. Filter sales for this customer by ID or exact Name match
-  const customerSales = sales.filter(s => 
-    (customerId && s.customerId === customerId) || 
-    (cNameLower && s.customerName && s.customerName.trim().toLowerCase() === cNameLower)
-  );
+  const matchedCustomerIds = new Set<string>();
+  if (customerId) matchedCustomerIds.add(customerId);
+  if (matchingVendor?.linkedCustomerId) matchedCustomerIds.add(matchingVendor.linkedCustomerId);
+
+  const matchedVendorIds = new Set<string>();
+  if (matchingVendor?.id) matchedVendorIds.add(matchingVendor.id);
+  if (customerId) {
+    const custObj = getStoredCustomers().find(c => c.id === customerId);
+    if (custObj?.linkedVendorId) matchedVendorIds.add(custObj.linkedVendorId);
+  }
+
+  // 1. Filter sales for this customer by ID, counterparty link, or normalized Name match
+  const customerSales = sales.filter(s => {
+    if (s.customerId && (matchedCustomerIds.has(s.customerId) || matchedVendorIds.has(s.customerId))) return true;
+    if (s.vendorId && matchedVendorIds.has(s.vendorId)) return true;
+    const sCustNorm = normalizeEntityName(s.customerName);
+    if (sCustNorm && (sCustNorm === cNameNorm || (vNameNorm && sCustNorm === vNameNorm))) return true;
+    const sVendNorm = normalizeEntityName(s.vendorName);
+    if (sVendNorm && (sVendNorm === cNameNorm || (vNameNorm && sVendNorm === vNameNorm))) return true;
+    return false;
+  });
 
   // 2. Filter direct ledger entries for this customer (deduplicated)
-  const customerEntries = deduplicateCustomerLedger(ledgerEntries).filter(e => 
-    (customerId && e.customerId === customerId) || 
-    (cNameLower && e.customerName && e.customerName.trim().toLowerCase() === cNameLower)
-  );
+  const customerEntries = deduplicateCustomerLedger(ledgerEntries).filter(e => {
+    if (e.customerId && (matchedCustomerIds.has(e.customerId) || matchedVendorIds.has(e.customerId))) return true;
+    const eCustNorm = normalizeEntityName(e.customerName);
+    if (eCustNorm && (eCustNorm === cNameNorm || (vNameNorm && eCustNorm === vNameNorm))) return true;
+    return false;
+  });
+
+  // 2.5 Filter matching vendor ledger entries early so direct sale cash_received entries are not double-subtracted
+  const vEntries = matchingVendor
+    ? deduplicateVendorLedger(vendorLedger).filter(e =>
+        (e.vendorId && (matchedVendorIds.has(e.vendorId) || matchedCustomerIds.has(e.vendorId))) ||
+        (vNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === vNameNorm) ||
+        (cNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === cNameNorm)
+      )
+    : [];
 
   let totalInvoicedSales = 0;
   for (const s of customerSales) {
@@ -1180,10 +1227,15 @@ export function calculateCustomerNetBalance(
 
   let totalSalesCashReceived = 0;
   for (const s of customerSales) {
-    const directForThisSale = customerEntries
-      .filter(e => (e.referenceId === s.id || e.billNumber === s.id) && e.type === 'payment_received')
+    const netReceived = Math.max(0, subtractFinancial(s.amountReceived || 0, s.changeGiven || 0));
+    const directCustForThisSale = customerEntries
+      .filter(e => (e.referenceId === s.id || e.billNumber === s.id) && (e.type === 'payment_received' || (e.type as string) === 'credit'))
       .reduce((acc, e) => addFinancial(acc, e.amount ?? e.credit ?? 0), 0);
-    const checkoutCash = Math.max(0, subtractFinancial(s.amountReceived || 0, directForThisSale));
+    const directVendForThisSale = vEntries
+      .filter(e => (e.referenceId === s.id || e.billNumber === s.id) && (e.type === 'cash_received' || (e.type as string) === 'credit') && !e.id?.startsWith('VLE-CR-') && !e.id?.startsWith('VLE-VR-'))
+      .reduce((acc, e) => addFinancial(acc, e.amount ?? e.credit ?? 0), 0);
+    const directForThisSale = addFinancial(directCustForThisSale, directVendForThisSale);
+    const checkoutCash = Math.max(0, subtractFinancial(netReceived, directForThisSale));
     totalSalesCashReceived = addFinancial(totalSalesCashReceived, checkoutCash);
   }
   
@@ -1192,6 +1244,7 @@ export function calculateCustomerNetBalance(
   let openBalFromLedger: number | null = null;
 
   for (const entry of customerEntries) {
+    if (matchingVendor && entry.id?.startsWith('CLE-VR-')) continue; // Handled cleanly via vendorLedger & VendorReturn
     const eType = (entry.type as string) === 'debit' ? 'sale' : ((entry.type as string) === 'credit' ? 'payment_received' : entry.type);
     if (eType === 'opening_balance') {
       const d = safeFinancialNumber(entry.debit) || (entry.amount > 0 ? safeFinancialNumber(entry.amount) : 0);
@@ -1208,21 +1261,73 @@ export function calculateCustomerNetBalance(
   }
 
   let vendorPurchasesTotal = 0;
-  let vendorCashPaidTotal = 0;
+  let vendorCredits = 0;
+  let vendorDebits = 0;
   if (matchingVendor) {
-    const vPurchases = purchases.filter(p => p.vendorId === matchingVendor!.id || (p.vendorName && normalizeEntityName(p.vendorName) === normalizeEntityName(matchingVendor!.businessName)));
+    const vPurchases = purchases.filter(p =>
+      (p.vendorId && (matchedVendorIds.has(p.vendorId) || matchedCustomerIds.has(p.vendorId))) ||
+      (p.customerId && matchedCustomerIds.has(p.customerId)) ||
+      (p.vendorName && (normalizeEntityName(p.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(p.vendorName) === cNameNorm)))
+    );
     for (const p of vPurchases) {
       vendorPurchasesTotal = addFinancial(vendorPurchasesTotal, p.totalAmount || 0);
+      const directPurPaid = vEntries
+        .filter(e => (e.referenceId === p.id || e.id === `CSH-PUR-${p.id}` || (p.billNumber && e.billNumber === p.billNumber)) && (e.type === 'cash_sent' || (e.type as string) === 'debit'))
+        .reduce((acc, e) => addFinancial(acc, e.amount ?? e.debit ?? 0), 0);
+      const checkoutPurPaid = Math.max(0, subtractFinancial(p.amountPaid || 0, directPurPaid));
+      if (checkoutPurPaid > 0) {
+        vendorDebits = addFinancial(vendorDebits, checkoutPurPaid);
+      }
     }
-    const vEntries = vendorLedger.filter(e => e.vendorId === matchingVendor!.id);
     for (const ve of vEntries) {
-      if (ve.type === 'cash_sent' || ve.type === 'cash_received') {
-        vendorCashPaidTotal = addFinancial(vendorCashPaidTotal, ve.amount ?? ve.debit ?? 0);
+      if (ve.type === 'opening_balance') continue;
+      if (ve.id?.startsWith('VLE-CR-')) continue; // CustomerReturn handled natively via customerEntries & allCustomerReturns
+      if (ve.type === 'purchase') {
+        const alreadyInPurchases = vPurchases.some(p =>
+          p.id === ve.id ||
+          p.id === ve.referenceId ||
+          (ve.referenceId && (p.poId === ve.referenceId || p.id === `PUR-${ve.referenceId.replace(/^PO-/, '')}`)) ||
+          (ve.billNumber && p.billNumber && p.billNumber.trim().toLowerCase() === ve.billNumber.trim().toLowerCase())
+        );
+        if (alreadyInPurchases) continue;
+      }
+      const cAmt = Number(ve.credit ?? (ve.type === 'cash_received' || ve.type === 'adjustment' || ve.type === 'purchase' ? ve.amount : 0)) || 0;
+      const dAmt = Number(ve.debit ?? (ve.type === 'cash_sent' ? ve.amount : 0)) || 0;
+      vendorCredits = addFinancial(vendorCredits, cAmt);
+      vendorDebits = addFinancial(vendorDebits, dAmt);
+    }
+  }
+
+  // Ensure historical/standalone customer returns settled in cash/bank don't leave residual balance if pay entry was omitted
+  const allCustomerReturns = getStoredCustomerReturns();
+  for (const cr of allCustomerReturns) {
+    const crCustNorm = normalizeEntityName(cr.customerName);
+    const matchesCustReturn =
+      (cr.saleId && customerSales.some(s => s.id === cr.saleId)) ||
+      (cr.customerId && (matchedCustomerIds.has(cr.customerId) || matchedVendorIds.has(cr.customerId))) ||
+      (crCustNorm && (crCustNorm === cNameNorm || (vNameNorm && crCustNorm === vNameNorm)));
+    if (matchesCustReturn) {
+      const isCash = cr.refundMethod === 'cash_refund' || cr.refundMethod === 'bank_refund' || (cr as any).refundMethod === 'cash';
+      if ((cr.totalRefundAmount || 0) > 0) {
+        const hasCreditEntry = customerEntries.some(ce => ce.id === `CLE-CR-${cr.id}` || (ce.referenceId === cr.id && !ce.id?.includes('PAY') && (ce.credit === cr.totalRefundAmount || ce.type === 'payment_received')));
+        if (!hasCreditEntry) {
+          ledgerCredits = addFinancial(ledgerCredits, cr.totalRefundAmount);
+        }
+        if (isCash) {
+          const hasPayEntry = customerEntries.some(ce => ce.id === `CLE-CR-PAY-${cr.id}` || (ce.referenceId === cr.id && (ce.type === 'cash_refund' || ce.debit === cr.totalRefundAmount)));
+          if (!hasPayEntry) {
+            ledgerDebits = addFinancial(ledgerDebits, cr.totalRefundAmount);
+          }
+        }
       }
     }
   }
 
-  const effectiveOpeningBalance = openBalFromLedger !== null ? openBalFromLedger : safeFinancialNumber(openingBalance, 0);
+  const effectiveOpeningBalance = openBalFromLedger !== null 
+    ? openBalFromLedger 
+    : (safeFinancialNumber(openingBalance, 0) !== 0 
+        ? safeFinancialNumber(openingBalance, 0) 
+        : (matchingVendor ? Number(matchingVendor.openingBalance) || 0 : 0));
   const netBalance = addFinancial(
     effectiveOpeningBalance,
     totalInvoicedSales,
@@ -1230,7 +1335,8 @@ export function calculateCustomerNetBalance(
     ledgerDebits,
     -ledgerCredits,
     -vendorPurchasesTotal,
-    vendorCashPaidTotal
+    vendorDebits,
+    -vendorCredits
   );
   return roundCurrency(netBalance);
 }
@@ -1249,37 +1355,60 @@ export function computeCustomerLedgerRows(
 ): ComputedCustomerLedgerRow[] {
   const rows: ComputedCustomerLedgerRow[] = [];
   const customerId = customer.id;
-  const customerNameLower = customer.name?.trim().toLowerCase();
+  const cNameNorm = normalizeEntityName(customer.name);
+  const matchingVendor = findMatchingVendorForCustomer(customer, vendors);
+  const vNameNorm = matchingVendor ? normalizeEntityName(matchingVendor.businessName) : '';
+
+  const matchedCustomerIds = new Set<string>();
+  if (customerId) matchedCustomerIds.add(customerId);
+  if (matchingVendor?.linkedCustomerId) matchedCustomerIds.add(matchingVendor.linkedCustomerId);
+
+  const matchedVendorIds = new Set<string>();
+  if (matchingVendor?.id) matchedVendorIds.add(matchingVendor.id);
+  if (customer.linkedVendorId) matchedVendorIds.add(customer.linkedVendorId);
 
   // 1. Direct Customer Ledger Entries for this customer (deduplicated)
-  const directEntries = deduplicateCustomerLedger(ledgerEntries).filter(e => 
-    (customerId && e.customerId === customerId) || 
-    (customerNameLower && e.customerName && e.customerName.trim().toLowerCase() === customerNameLower)
-  );
+  const directEntries = deduplicateCustomerLedger(ledgerEntries).filter(e => {
+    if (e.customerId && (matchedCustomerIds.has(e.customerId) || matchedVendorIds.has(e.customerId))) return true;
+    const eCustNorm = normalizeEntityName(e.customerName);
+    if (eCustNorm && (eCustNorm === cNameNorm || (vNameNorm && eCustNorm === vNameNorm))) return true;
+    return false;
+  });
+
+  // Counterparty Vendor Ledger entries (if customer is also a supplier)
+  const matchingVendorEntries = matchingVendor
+    ? deduplicateVendorLedger(vendorLedger).filter(e =>
+        (e.vendorId && (matchedVendorIds.has(e.vendorId) || matchedCustomerIds.has(e.vendorId))) ||
+        (vNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === vNameNorm) ||
+        (cNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === cNameNorm)
+      )
+    : [];
 
   // 2. Opening Balance row
   const openEntry = directEntries.find(e => e.type === 'opening_balance');
   let openDebit = 0;
   let openCredit = 0;
-  let openDate = customer.openingBalanceDate || customer.createdAt || new Date(Date.now() - 365 * 86400000).toISOString();
+  let openDate = customer.openingBalanceDate || matchingVendor?.openingBalanceDate || customer.createdAt || new Date(Date.now() - 365 * 86400000).toISOString();
 
   if (openEntry) {
     openDebit = Number(openEntry.debit) || (Number(openEntry.amount) > 0 ? Number(openEntry.amount) : 0);
     openCredit = Number(openEntry.credit) || (Number(openEntry.amount) < 0 ? Math.abs(Number(openEntry.amount)) : 0);
     openDate = openEntry.date || openEntry.createdAt || openDate;
   } else {
-    const rawOpening = Number(customer.openingBalance) || 0;
+    const rawOpening = (customer.openingBalance !== undefined && customer.openingBalance !== 0) 
+      ? Number(customer.openingBalance) 
+      : (matchingVendor ? Number(matchingVendor.openingBalance) || 0 : 0);
     if (rawOpening > 0) openDebit = rawOpening;
     else if (rawOpening < 0) openCredit = Math.abs(rawOpening);
   }
 
-  if (openDebit > 0 || openCredit > 0 || (customer.openingBalance && customer.openingBalance !== 0)) {
+  if (openDebit > 0 || openCredit > 0 || (customer.openingBalance && customer.openingBalance !== 0) || (matchingVendor && matchingVendor.openingBalance !== 0)) {
     rows.push({
       id: openEntry?.id || `open-${customer.id}`,
       sourceType: 'opening_balance',
       date: openDate,
       entryCode: openEntry?.entryCode || 'Opening Bal',
-      description: openEntry?.description || 'Opening balance brought forward',
+      description: openEntry?.description || (matchingVendor ? `Opening balance brought forward (from Supplier ${matchingVendor.businessName})` : 'Opening balance brought forward'),
       debit: openDebit,
       credit: openCredit,
       runningBalance: 0,
@@ -1288,10 +1417,15 @@ export function computeCustomerLedgerRows(
   }
 
   // 3. Sales made to this customer
-  const customerSales = sales.filter(s => 
-    (customerId && s.customerId === customerId) || 
-    (customerNameLower && s.customerName && s.customerName.trim().toLowerCase() === customerNameLower)
-  );
+  const customerSales = sales.filter(s => {
+    if (s.customerId && (matchedCustomerIds.has(s.customerId) || matchedVendorIds.has(s.customerId))) return true;
+    if (s.vendorId && matchedVendorIds.has(s.vendorId)) return true;
+    const sCustNorm = normalizeEntityName(s.customerName);
+    if (sCustNorm && (sCustNorm === cNameNorm || (vNameNorm && sCustNorm === vNameNorm))) return true;
+    const sVendNorm = normalizeEntityName(s.vendorName);
+    if (sVendNorm && (sVendNorm === cNameNorm || (vNameNorm && sVendNorm === vNameNorm))) return true;
+    return false;
+  });
 
   for (const sale of customerSales) {
     const saleDate = sale.date || sale.createdAt || new Date().toISOString();
@@ -1314,14 +1448,21 @@ export function computeCustomerLedgerRows(
     // Payment on Invoice Row (Credit) - Recorded AFTER the invoice entry
     // Only display initial payment made at checkout; subsequent payments against this invoice
     // are displayed as individual ledger entries with their own date/time and slip references.
-    const isCredit = sale.paymentType === 'credit' || 
-                     sale.paymentStatus === 'credit' || 
-                     (typeof sale.paymentMethod === 'string' && sale.paymentMethod.toLowerCase() === 'credit') ||
-                     (Number(sale.balanceDue) >= Number(sale.totalAmount) && Number(sale.totalAmount) > 0 && (Number(sale.amountReceived) || 0) <= 0);
-    const directPaymentsForSale = directEntries
-      .filter(e => (e.referenceId === sale.id || e.billNumber === sale.id) && e.type === 'payment_received')
-      .reduce((acc, e) => acc + (Number(e.amount ?? e.credit) || 0), 0);
-    const amountReceivedAtCheckout = isCredit ? 0 : Math.max(0, (Number(sale.amountReceived) || 0) - directPaymentsForSale);
+    const netReceived = Math.max(0, subtractFinancial(Number(sale.amountReceived) || 0, Number(sale.changeGiven) || 0));
+    const isCredit = netReceived <= 0 && (
+      sale.paymentType === 'credit' ||
+      sale.paymentStatus === 'credit' ||
+      (typeof sale.paymentMethod === 'string' && sale.paymentMethod.toLowerCase() === 'credit') ||
+      (Number(sale.balanceDue) >= Number(sale.totalAmount) && Number(sale.totalAmount) > 0)
+    );
+    const directCustPaymentsForSale = directEntries
+      .filter(e => (e.referenceId === sale.id || e.billNumber === sale.id) && (e.type === 'payment_received' || (e.type as string) === 'credit'))
+      .reduce((acc, e) => addFinancial(acc, Number(e.amount ?? e.credit) || 0), 0);
+    const directVendPaymentsForSale = matchingVendorEntries
+      .filter(e => (e.referenceId === sale.id || e.billNumber === sale.id) && (e.type === 'cash_received' || (e.type as string) === 'credit') && !e.id?.startsWith('VLE-CR-') && !e.id?.startsWith('VLE-VR-'))
+      .reduce((acc, e) => addFinancial(acc, Number(e.amount ?? e.credit) || 0), 0);
+    const directPaymentsForSale = addFinancial(directCustPaymentsForSale, directVendPaymentsForSale);
+    const amountReceivedAtCheckout = isCredit ? 0 : Math.max(0, subtractFinancial(netReceived, directPaymentsForSale));
 
     if (amountReceivedAtCheckout > 0) {
       const isFull = amountReceivedAtCheckout >= (Number(sale.totalAmount) || 0);
@@ -1354,7 +1495,7 @@ export function computeCustomerLedgerRows(
         debit: 0,
         credit: amountReceivedAtCheckout,
         runningBalance: 0,
-        paymentMethod: 'Cash',
+        paymentMethod: sale.paymentMethod && sale.paymentMethod.toLowerCase() !== 'credit' ? sale.paymentMethod : 'Cash',
         rawObject: sale,
       });
     }
@@ -1372,7 +1513,7 @@ export function computeCustomerLedgerRows(
       const creditAmt = Number(entry.amount ?? entry.credit ?? 0);
       const alreadyInRows = rows.some(r => 
         r.id === entry.id ||
-        (entry.referenceId && (r.id === `sale-pay-${entry.referenceId}` || r.referenceId === entry.referenceId) && r.credit === creditAmt)
+        (entry.referenceId && r.id === `sale-pay-${entry.referenceId}` && r.credit === creditAmt)
       );
       if (alreadyInRows) continue;
       credit = creditAmt;
@@ -1407,6 +1548,179 @@ export function computeCustomerLedgerRows(
     });
   }
 
+  // 4.5. Counterparty Purchases & Vendor Ledger Entries if matching vendor exists
+  if (matchingVendor) {
+    const vPurchases = purchases.filter(p =>
+      (p.vendorId && (matchedVendorIds.has(p.vendorId) || matchedCustomerIds.has(p.vendorId))) ||
+      (p.customerId && matchedCustomerIds.has(p.customerId)) ||
+      (p.vendorName && (normalizeEntityName(p.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(p.vendorName) === cNameNorm)))
+    );
+
+    for (const pur of vPurchases) {
+      const purDate = pur.date || pur.createdAt || new Date().toISOString();
+      const itemsSummary = pur.items?.map(it => `${it.productName} (${it.quantity})`).join(', ') || '';
+      rows.push({
+        id: `vend-pur-${pur.id}`,
+        sourceType: 'purchase',
+        date: purDate,
+        entryCode: pur.billNumber ? `Bill #${pur.billNumber}` : pur.id,
+        billNumber: pur.billNumber || pur.id,
+        referenceId: pur.id,
+        description: `Purchase Bill #${pur.billNumber || pur.id} from ${matchingVendor.businessName}${itemsSummary ? ` (${itemsSummary})` : ''}`,
+        debit: 0,
+        credit: Number(pur.totalAmount) || 0,
+        runningBalance: 0,
+        rawObject: pur,
+      });
+
+      const directCashPaid = matchingVendorEntries
+        .filter(e => (e.referenceId === pur.id || e.id === `CSH-PUR-${pur.id}` || (pur.billNumber && e.billNumber === pur.billNumber)) && (e.type === 'cash_sent' || (e.type as string) === 'debit'))
+        .reduce((acc, e) => addFinancial(acc, Number(e.amount ?? e.debit) || 0), 0);
+      const amountPaidAtCheckout = Math.max(0, subtractFinancial(Number(pur.amountPaid) || 0, directCashPaid));
+      if (amountPaidAtCheckout > 0) {
+        const baseMs = parseDateTimestamp(purDate);
+        const payDate = baseMs > 0 ? new Date(baseMs + 1000).toISOString() : purDate;
+        rows.push({
+          id: `vend-pur-pay-${pur.id}`,
+          sourceType: 'cash_sent',
+          date: payDate,
+          entryCode: 'Cash Paid',
+          billNumber: pur.billNumber || pur.id,
+          referenceId: pur.id,
+          description: `Cash paid on Purchase Bill #${pur.billNumber || pur.id}`,
+          debit: amountPaidAtCheckout,
+          credit: 0,
+          runningBalance: 0,
+          paymentMethod: pur.paymentMethod || 'Cash',
+          rawObject: pur,
+        });
+      }
+    }
+
+    for (const ve of matchingVendorEntries) {
+      if (ve.type === 'opening_balance') continue;
+
+      if (ve.type === 'purchase') {
+        const alreadyInPurchases = rows.some(r =>
+          r.sourceType === 'purchase' && (
+            r.id === ve.id ||
+            r.id === `vend-pur-${ve.referenceId}` ||
+            r.referenceId === ve.referenceId ||
+            (ve.referenceId && r.rawObject && ((r.rawObject as any).poId === ve.referenceId || r.rawObject.id === ve.referenceId)) ||
+            (ve.billNumber && r.billNumber && r.billNumber.trim().toLowerCase() === ve.billNumber.trim().toLowerCase())
+          )
+        );
+        if (alreadyInPurchases) continue;
+      }
+
+      const debit = Number(ve.debit ?? (ve.type === 'cash_sent' ? (ve.amount ?? 0) : 0)) || 0;
+      const credit = Number(ve.credit ?? (ve.type === 'cash_received' || ve.type === 'adjustment' || ve.type === 'purchase' ? (ve.amount ?? 0) : 0)) || 0;
+      const isReturnCredit = (ve.id?.startsWith('VLE-CR-') || ve.id?.startsWith('VLE-VR-')) && !ve.id?.includes('PAY');
+      const isReturnPay = ve.id?.startsWith('VLE-CR-PAY-') || ve.id?.startsWith('CLE-CR-PAY-') || ve.id?.startsWith('VLE-VR-PAY-');
+      const isReturn = isReturnCredit || isReturnPay || ve.entryCode?.includes('Credit Note') || ve.entryCode?.includes('Debit Note') || ve.description?.includes('Return');
+      const sourceType = ve.type === 'purchase'
+        ? 'purchase'
+        : (ve.id?.startsWith('VLE-CR-PAY-')
+            ? 'cash_refund'
+            : (ve.id?.startsWith('VLE-CR-')
+                ? 'payment_received'
+                : (credit > 0 ? 'payment_received' : 'cash_sent')));
+
+      const alreadyInRows = rows.some(r =>
+        r.id === ve.id ||
+        r.id === `vend-leg-${ve.id}` ||
+        (ve.id?.startsWith('VLE-CR-') && !ve.id?.includes('PAY') && ve.referenceId && (r.id === `CLE-CR-${ve.referenceId}` || (r.referenceId === ve.referenceId && !r.id.includes('PAY') && r.credit === credit))) ||
+        (ve.id?.startsWith('VLE-CR-PAY-') && ve.referenceId && (r.id === `CLE-CR-PAY-${ve.referenceId}` || (r.referenceId === ve.referenceId && r.id.includes('PAY') && r.debit === debit))) ||
+        (ve.id?.startsWith('VLE-VR-') && !ve.id?.includes('PAY') && ve.referenceId && (r.id === `CLE-VR-${ve.referenceId}` || (r.referenceId === ve.referenceId && !r.id.includes('PAY') && r.debit === debit))) ||
+        (ve.id?.startsWith('VLE-VR-PAY-') && ve.referenceId && (r.id === `CLE-VR-PAY-${ve.referenceId}` || (r.referenceId === ve.referenceId && r.id.includes('PAY') && r.credit === credit))) ||
+        (credit > 0 && ve.referenceId && r.id === `sale-pay-${ve.referenceId}` && r.credit === credit) ||
+        (debit > 0 && ve.referenceId && r.id === `vend-pur-pay-${ve.referenceId}` && r.debit === debit)
+      );
+      if (alreadyInRows) continue;
+
+      rows.push({
+        id: `vend-leg-${ve.id}`,
+        sourceType: sourceType as any,
+        date: ve.date || ve.createdAt || new Date().toISOString(),
+        entryCode: ve.entryCode || (isReturn ? 'Credit Note' : (credit > 0 ? 'Cash Recv' : 'Cash Sent')),
+        billNumber: ve.billNumber,
+        referenceId: ve.referenceId || ve.id,
+        description: ve.description || `Counterparty ledger entry: ${ve.entryCode}`,
+        debit,
+        credit,
+        runningBalance: 0,
+        paymentMethod: ve.paymentMethod,
+        rawObject: ve,
+      });
+    }
+  }
+
+  // 4.6. Ensure all Customer Returns (Credit Notes & Cash Refunds) are properly represented
+  const allCustomerReturns = getStoredCustomerReturns();
+  const returnsForCustomer = allCustomerReturns.filter(cr => {
+    const crCustNorm = normalizeEntityName(cr.customerName);
+    return (cr.saleId && customerSales.some(s => s.id === cr.saleId)) ||
+      (cr.customerId && (matchedCustomerIds.has(cr.customerId) || matchedVendorIds.has(cr.customerId))) ||
+      (crCustNorm && (crCustNorm === cNameNorm || (vNameNorm && crCustNorm === vNameNorm)));
+  });
+
+  for (const cr of returnsForCustomer) {
+    const crDate = cr.date || cr.createdAt || new Date().toISOString();
+    const isCashSettled = cr.refundMethod === 'cash_refund' || cr.refundMethod === 'bank_refund' || (cr as any).refundMethod === 'cash';
+    const refundAmt = Number(cr.totalRefundAmount) || 0;
+    if (refundAmt <= 0) continue;
+
+    // Check if Credit Note row is in rows
+    const hasCreditNoteRow = rows.some(r => 
+      r.id === `CLE-CR-${cr.id}` || 
+      (r.referenceId === cr.id && r.credit === refundAmt && (r.entryCode?.includes('Credit') || r.description?.includes('Return')))
+    );
+
+    if (!hasCreditNoteRow) {
+      rows.push({
+        id: `CLE-CR-${cr.id}`,
+        sourceType: 'payment_received',
+        date: crDate,
+        entryCode: cr.creditNoteNumber || 'Credit Note',
+        billNumber: cr.returnNumber,
+        referenceId: cr.id,
+        description: `Sales Return Credit Note #${cr.returnNumber} (${cr.items.map(it => `${it.productName} x${it.quantity}`).join(', ')})${cr.saleId ? ` [Ref: ${cr.saleId}]` : ''}`,
+        debit: 0,
+        credit: refundAmt,
+        runningBalance: 0,
+        rawObject: cr,
+      });
+    }
+
+    // Check if Cash Refund Paid row is in rows (when cash settled)
+    if (isCashSettled) {
+      const hasPayRow = rows.some(r => 
+        r.id === `CLE-CR-PAY-${cr.id}` || 
+        r.id === `pay-cr-${cr.id}` ||
+        (r.referenceId === cr.id && r.debit === refundAmt && (r.entryCode?.includes('Refund') || r.description?.includes('refund')))
+      );
+
+      if (!hasPayRow) {
+        const baseMs = parseDateTimestamp(crDate);
+        const payDate = baseMs > 0 ? new Date(baseMs + 1000).toISOString() : crDate;
+        rows.push({
+          id: `CLE-CR-PAY-${cr.id}`,
+          sourceType: 'cash_refund',
+          date: payDate,
+          entryCode: 'Cash Refund',
+          billNumber: cr.returnNumber,
+          referenceId: cr.id,
+          description: `Cash refund paid to customer for Return #${cr.returnNumber}${cr.saleId ? ` [Ref: ${cr.saleId}]` : ''}`,
+          debit: refundAmt,
+          credit: 0,
+          runningBalance: 0,
+          paymentMethod: cr.refundMethod === 'bank_refund' ? 'Bank Transfer' : 'Cash',
+          rawObject: cr,
+        });
+      }
+    }
+  }
+
   // 5. Sort strictly chronologically (oldest to newest) by timestamp (date / createdAt)
   rows.sort((a, b) => {
     const timeA = parseDateTimestamp(a.date);
@@ -1418,11 +1732,19 @@ export function computeCustomerLedgerRows(
     // Same millisecond tiebreaker: invoice before its immediate payment
     if (a.id.startsWith('sale-inv') && b.id.startsWith('sale-pay')) return -1;
     if (a.id.startsWith('sale-pay') && b.id.startsWith('sale-inv')) return 1;
+    if (a.id.startsWith('vend-pur-') && !a.id.startsWith('vend-pur-pay-') && b.id.startsWith('vend-pur-pay-')) return -1;
+    if (b.id.startsWith('vend-pur-') && !b.id.startsWith('vend-pur-pay-') && a.id.startsWith('vend-pur-pay-')) return 1;
+
+    // Credit Note strictly before its cash refund on the same date/timestamp
+    if (a.id.includes('CR') && !a.id.includes('PAY') && b.id.includes('PAY')) return -1;
+    if (b.id.includes('CR') && !b.id.includes('PAY') && a.id.includes('PAY')) return 1;
 
     const priorityOrder: Record<string, number> = {
       opening_balance: 1,
       sale: 2,
+      purchase: 2,
       payment_received: 3,
+      cash_sent: 4,
       cash_refund: 4,
       adjustment: 5,
     };
@@ -1506,14 +1828,16 @@ export function recordCustomerPaymentAndUpdateAll(
   const numAmt = Number(entryData.amount ?? (isPayment ? entryData.credit : entryData.debit) ?? 0);
   const refClean = (entryData.referenceId || entryData.billNumber || '').trim().toLowerCase();
 
-  // Double-submission guard: prevent duplicate entry within 10 seconds or identical reference
+  // Double-submission guard: prevent accidental double-click duplicate within 10 seconds
   const existingRecent = currentLedger.find(e => {
     if (e.customerId !== entryData.customerId || e.type !== entryData.type) return false;
     const eAmt = Number(e.amount ?? (isPayment ? e.credit : e.debit) ?? 0);
     if (Math.abs(eAmt - numAmt) > 0.01) return false;
-    if (refClean && (e.referenceId?.toLowerCase() === refClean || e.billNumber?.toLowerCase() === refClean)) return true;
     const timeDiff = Math.abs(new Date((e as any).createdAt || e.date).getTime() - Date.now());
-    if (timeDiff < 10000) return true;
+    if (timeDiff < 10000) {
+      const eRef = (e.referenceId || e.billNumber || '').trim().toLowerCase();
+      if (!refClean || !eRef || eRef === refClean) return true;
+    }
     return false;
   });
 
@@ -1526,9 +1850,11 @@ export function recordCustomerPaymentAndUpdateAll(
     };
   }
 
+  const matchedCustomer = currentCustomers.find(c => c.id === entryData.customerId);
   const entryDate = entryData.date || new Date().toISOString();
   const newEntry: CustomerLedgerEntry = {
     ...entryData,
+    customerName: entryData.customerName || matchedCustomer?.name,
     id: `CLE-${Date.now()}`,
     date: entryDate,
     createdAt: (entryData as any).createdAt || entryDate,
@@ -1551,15 +1877,22 @@ export function recordCustomerPaymentAndUpdateAll(
       if (s.id === saleId) {
         saleUpdated = true;
         const payAmount = Number(entryData.credit ?? entryData.amount ?? 0);
-        const newReceived = (s.amountReceived || 0) + payAmount;
+        const newReceived = roundCurrency(addFinancial(s.amountReceived || 0, payAmount));
         const totalToPay = s.netAmount !== undefined ? s.netAmount : s.totalAmount;
-        const newBalance = Math.max(0, totalToPay - newReceived);
+        const newBalance = Math.max(0, roundCurrency(subtractFinancial(totalToPay, newReceived)));
+        const nextPaymentStatus = newBalance <= 0 ? ('paid' as const) : (newReceived > 0 ? ('partial' as const) : ('credit' as const));
+        const nextPaymentType = newBalance <= 0 ? ('cash' as const) : (newReceived > 0 ? ('partial' as const) : ('credit' as const));
+        const nextPaymentMethod = newReceived > 0
+          ? (s.paymentMethod && s.paymentMethod.toLowerCase() !== 'credit' ? s.paymentMethod : (entryData.paymentMethod || 'Cash'))
+          : 'Credit';
         return {
           ...s,
           amountReceived: newReceived,
           balanceDue: newBalance,
           netBalanceDue: newBalance,
-          paymentStatus: newBalance <= 0 ? ('paid' as const) : (newReceived > 0 ? ('partial' as const) : ('credit' as const)),
+          paymentStatus: nextPaymentStatus,
+          paymentType: nextPaymentType,
+          paymentMethod: nextPaymentMethod,
           updatedAt: new Date().toISOString(),
         };
       }
@@ -1613,15 +1946,17 @@ export function updateCustomerPaymentAndUpdateAll(
     updatedSales = updatedSales.map(s => {
       if (s.id === existing.referenceId) {
         salesChanged = true;
-        const reversedReceived = Math.max(0, (s.amountReceived || 0) - oldAmount);
+        const reversedReceived = Math.max(0, roundCurrency(subtractFinancial(s.amountReceived || 0, oldAmount)));
         const totalToPay = s.netAmount !== undefined ? s.netAmount : s.totalAmount;
-        const newBalance = Math.max(0, totalToPay - reversedReceived);
+        const newBalance = Math.max(0, roundCurrency(subtractFinancial(totalToPay, reversedReceived)));
         return {
           ...s,
           amountReceived: reversedReceived,
           balanceDue: newBalance,
           netBalanceDue: newBalance,
           paymentStatus: newBalance <= 0 ? ('paid' as const) : (reversedReceived > 0 ? ('partial' as const) : ('credit' as const)),
+          paymentType: newBalance <= 0 ? ('cash' as const) : (reversedReceived > 0 ? ('partial' as const) : ('credit' as const)),
+          paymentMethod: reversedReceived > 0 ? (s.paymentMethod && s.paymentMethod.toLowerCase() !== 'credit' ? s.paymentMethod : 'Cash') : 'Credit',
           updatedAt: new Date().toISOString(),
         };
       }
@@ -1634,15 +1969,17 @@ export function updateCustomerPaymentAndUpdateAll(
     updatedSales = updatedSales.map(s => {
       if (s.id === targetRefId) {
         salesChanged = true;
-        const newReceived = (s.amountReceived || 0) + newAmount;
+        const newReceived = roundCurrency(addFinancial(s.amountReceived || 0, newAmount));
         const totalToPay = s.netAmount !== undefined ? s.netAmount : s.totalAmount;
-        const newBalance = Math.max(0, totalToPay - newReceived);
+        const newBalance = Math.max(0, roundCurrency(subtractFinancial(totalToPay, newReceived)));
         return {
           ...s,
           amountReceived: newReceived,
           balanceDue: newBalance,
           netBalanceDue: newBalance,
           paymentStatus: newBalance <= 0 ? ('paid' as const) : (newReceived > 0 ? ('partial' as const) : ('credit' as const)),
+          paymentType: newBalance <= 0 ? ('cash' as const) : (newReceived > 0 ? ('partial' as const) : ('credit' as const)),
+          paymentMethod: newReceived > 0 ? (s.paymentMethod && s.paymentMethod.toLowerCase() !== 'credit' ? s.paymentMethod : (entryData.paymentMethod || 'Cash')) : 'Credit',
           updatedAt: new Date().toISOString(),
         };
       }
@@ -1692,15 +2029,17 @@ export function deleteCustomerPaymentAndUpdateAll(
     updatedSales = updatedSales.map(s => {
       if (s.id === existing.referenceId) {
         salesChanged = true;
-        const reversedReceived = Math.max(0, (s.amountReceived || 0) - payAmount);
+        const reversedReceived = Math.max(0, roundCurrency(subtractFinancial(s.amountReceived || 0, payAmount)));
         const totalToPay = s.netAmount !== undefined ? s.netAmount : s.totalAmount;
-        const newBalance = Math.max(0, totalToPay - reversedReceived);
+        const newBalance = Math.max(0, roundCurrency(subtractFinancial(totalToPay, reversedReceived)));
         return {
           ...s,
           amountReceived: reversedReceived,
           balanceDue: newBalance,
           netBalanceDue: newBalance,
           paymentStatus: newBalance <= 0 ? ('paid' as const) : (reversedReceived > 0 ? ('partial' as const) : ('credit' as const)),
+          paymentType: newBalance <= 0 ? ('cash' as const) : (reversedReceived > 0 ? ('partial' as const) : ('credit' as const)),
+          paymentMethod: reversedReceived > 0 ? (s.paymentMethod && s.paymentMethod.toLowerCase() !== 'credit' ? s.paymentMethod : 'Cash') : 'Credit',
           updatedAt: new Date().toISOString(),
         };
       }
@@ -1953,6 +2292,7 @@ export function saveStoredPurchases(purchases: Purchase[]): void {
 export function deduplicateVendorLedger(entries: VendorLedgerEntry[]): VendorLedgerEntry[] {
   if (!entries || !Array.isArray(entries)) return [];
   const seenIds = new Set<string>();
+  const seenSyncPayKeys = new Set<string>();
   const seenPaymentKeys = new Set<string>();
   const result: VendorLedgerEntry[] = [];
 
@@ -1962,24 +2302,31 @@ export function deduplicateVendorLedger(entries: VendorLedgerEntry[]): VendorLed
 
     const isPayment = e.type === 'cash_sent' || (e.type as string) === 'debit';
     const ref = (e.referenceId || e.billNumber || '').trim().toLowerCase();
-    const dateDay = (e.date || e.createdAt || '').split('T')[0];
     const amt = Number(e.amount ?? e.debit ?? 0);
+    const tsMs = new Date(e.createdAt || e.date || '').getTime();
+    const tsBucket = !isNaN(tsMs) && tsMs > 0 ? String(Math.floor(tsMs / 5000)) : (e.createdAt || e.date || '');
+
+    let syncPayKey = '';
+    if (isPayment && amt > 0 && e.id.startsWith('vleg-pay-') && ref) {
+      syncPayKey = `vleg-pay:${e.vendorId}:${ref}:${amt}`;
+    }
 
     let paymentKey = '';
-    if (isPayment && amt > 0) {
+    if (isPayment && amt > 0 && !e.id.startsWith('vleg-pay-') && !e.id.startsWith('VLE-')) {
       if (ref) {
-        paymentKey = `vendor-pay:${e.vendorId}:${ref}:${amt}:${dateDay}`;
+        paymentKey = `vendor-pay:${e.vendorId}:${ref}:${amt}:${tsBucket}`;
       } else {
         const descKey = (e.description || e.entryCode || '').trim().toLowerCase();
-        paymentKey = `vendor-pay:${e.vendorId}:noref:${amt}:${dateDay}:${descKey}`;
+        paymentKey = `vendor-pay:${e.vendorId}:noref:${amt}:${tsBucket}:${descKey}`;
       }
     }
 
-    if (paymentKey && seenPaymentKeys.has(paymentKey)) {
+    if ((syncPayKey && seenSyncPayKeys.has(syncPayKey)) || (paymentKey && seenPaymentKeys.has(paymentKey))) {
       continue;
     }
 
     seenIds.add(e.id);
+    if (syncPayKey) seenSyncPayKeys.add(syncPayKey);
     if (paymentKey) seenPaymentKeys.add(paymentKey);
     result.push(e);
   }
@@ -2098,6 +2445,20 @@ export function calculateVendorBalance(
     }
   }
 
+  // Ensure historical/standalone vendor returns settled in cash/bank don't leave residual balance if pay entry was omitted
+  const allVendorReturns = getStoredVendorReturns();
+  for (const vr of allVendorReturns) {
+    if ((vr.vendorId && matchedVendorIds.has(vr.vendorId)) || (vNameNorm && vr.vendorName && normalizeEntityName(vr.vendorName) === vNameNorm)) {
+      const isCash = vr.settlementMethod === 'cash_refund' || vr.settlementMethod === 'bank_refund' || (vr as any).settlementMethod === 'cash';
+      if (isCash && (vr.totalAmount || 0) > 0) {
+        const hasPayEntry = vendorEntries.some(ve => ve.id === `VLE-VR-PAY-${vr.id}` || (ve.referenceId === vr.id && (ve.type === 'cash_received' || ve.credit === vr.totalAmount)));
+        if (!hasPayEntry) {
+          ledgerCredits = addFinancial(ledgerCredits, vr.totalAmount);
+        }
+      }
+    }
+  }
+
   const effectiveOpeningBalance = openBalFromLedger !== null ? openBalFromLedger : safeFinancialNumber(vendor?.openingBalance, 0);
   let balance = effectiveOpeningBalance;
 
@@ -2155,13 +2516,14 @@ export function calculateVendorBalance(
 
     // Direct payments in customer ledger for this sale
     const directCashReceivedCust = custEntries
-      .filter(e => (e.referenceId === sale.id || e.billNumber === sale.id) && e.type === 'payment_received')
+      .filter(e => (e.referenceId === sale.id || e.billNumber === sale.id) && e.type === 'payment_received' && !e.id?.startsWith('CLE-CR-') && !e.id?.startsWith('CLE-VR-'))
       .reduce((acc, e) => addFinancial(acc, e.amount ?? e.credit ?? 0), 0);
 
     const directCashReceived = addFinancial(directCashReceivedVend, directCashReceivedCust);
 
     // Any checkout cash received or invoice payment not yet in vendorEntries as cash_received
-    const amountReceivedAtCheckout = Math.max(0, subtractFinancial(sale.amountReceived || 0, directCashReceived));
+    const netSaleReceived = Math.max(0, subtractFinancial(sale.amountReceived || 0, sale.changeGiven || 0));
+    const amountReceivedAtCheckout = Math.max(0, subtractFinancial(netSaleReceived, directCashReceived));
     if (amountReceivedAtCheckout > 0) {
       balance = addFinancial(balance, amountReceivedAtCheckout);
     }
@@ -2169,26 +2531,51 @@ export function calculateVendorBalance(
     if (directCashReceivedCust > 0) {
       balance = addFinancial(balance, directCashReceivedCust);
     }
-
-    // Add back returns on this sale if not already in vendorEntries
-    const returnsForSale = allCustReturns.filter(r => r.saleId === sale.id);
-    for (const ret of returnsForSale) {
-      const hasVLE = vendorEntries.some(e => e.referenceId === ret.id || e.billNumber === ret.returnNumber || e.id === `VLE-CR-${ret.id}`);
-      if (!hasVLE && ret.totalRefundAmount > 0) {
-        balance = addFinancial(balance, ret.totalRefundAmount);
-      }
-    }
   }
 
-  // 4. Any standalone customer payments received (not tied to a specific sale already processed above)
+  // 4. Any standalone customer payments received (not tied to a specific sale already processed above, excluding synthetic return entries)
   const standaloneCustPayments = custEntries.filter(e => 
     e.type === 'payment_received' && 
+    !e.id?.startsWith('CLE-CR-') &&
+    !e.id?.startsWith('CLE-VR-') &&
     (!e.referenceId || !vendorSales.some(s => s.id === e.referenceId))
   );
   for (const pay of standaloneCustPayments) {
     const inVend = vendorEntries.some(ve => ve.id === pay.id || (pay.billNumber && ve.billNumber === pay.billNumber));
     if (!inVend) {
       balance = addFinancial(balance, pay.amount ?? pay.credit ?? 0);
+    }
+  }
+
+  // 5. Ensure all counterparty Customer Sales Returns (Credit Note & Cash Refund Paid) are both reflected in Vendor balance
+  for (const cr of allCustReturns) {
+    const crCustNorm = normalizeEntityName(cr.customerName);
+    const matchesCounterparty =
+      (cr.saleId && vendorSales.some(s => s.id === cr.saleId)) ||
+      (cr.customerId && (matchedCustomerIds.has(cr.customerId) || matchedVendorIds.has(cr.customerId))) ||
+      (crCustNorm && (crCustNorm === vNameNorm || (cNameNorm && crCustNorm === cNameNorm)));
+    if (!matchesCounterparty) continue;
+
+    const refundAmt = Number(cr.totalRefundAmount) || 0;
+    if (refundAmt <= 0) continue;
+
+    const hasCreditNoteInVend = vendorEntries.some(ve =>
+      ve.id === `VLE-CR-${cr.id}` ||
+      (ve.referenceId === cr.id && !ve.id?.includes('PAY') && (Number(ve.credit ?? 0) === refundAmt || ve.type === 'adjustment'))
+    );
+    if (!hasCreditNoteInVend) {
+      balance = addFinancial(balance, refundAmt);
+    }
+
+    const isCash = cr.refundMethod === 'cash_refund' || cr.refundMethod === 'bank_refund' || (cr as any).refundMethod === 'cash';
+    if (isCash) {
+      const hasPayInVend = vendorEntries.some(ve =>
+        ve.id === `VLE-CR-PAY-${cr.id}` ||
+        (ve.referenceId === cr.id && (ve.id?.includes('PAY') || ve.type === 'cash_sent') && Number(ve.debit ?? ve.amount ?? 0) === refundAmt)
+      );
+      if (!hasPayInVend) {
+        balance = subtractFinancial(balance, refundAmt);
+      }
     }
   }
 
@@ -2361,7 +2748,7 @@ export function getVendorFullLedger(
       const debitAmt = Number(entry.amount ?? entry.debit ?? 0);
       const alreadyInRawRows = rawRows.some(r => 
         r.id === entry.id ||
-        (entry.referenceId && (r.id === `pur-pay-${entry.referenceId}` || r.referenceId === entry.referenceId) && r.debit === debitAmt) ||
+        (entry.referenceId && r.id === `pur-pay-${entry.referenceId}` && r.debit === debitAmt) ||
         (entry.billNumber && r.billNumber === entry.billNumber && r.sourceType === 'cash_sent' && r.debit === debitAmt)
       );
       if (alreadyInRawRows) {
@@ -2442,11 +2829,12 @@ export function getVendorFullLedger(
       .filter(e => (e.referenceId === sale.id || e.billNumber === sale.id) && (e.type === 'cash_received' || (e.type as string) === 'credit'))
       .reduce((acc, e) => acc + (Number(e.amount ?? e.credit) || 0), 0);
     const directCashReceivedCust = custEntries
-      .filter(e => (e.referenceId === sale.id || e.billNumber === sale.id) && e.type === 'payment_received')
+      .filter(e => (e.referenceId === sale.id || e.billNumber === sale.id) && e.type === 'payment_received' && !e.id?.startsWith('CLE-CR-') && !e.id?.startsWith('CLE-VR-'))
       .reduce((acc, e) => acc + (Number(e.amount ?? e.credit) || 0), 0);
 
     const directCashReceived = directCashReceivedVend + directCashReceivedCust;
-    const amountReceivedAtCheckout = Math.max(0, (Number(sale.amountReceived) || 0) - directCashReceived);
+    const netSaleReceived = Math.max(0, (Number(sale.amountReceived) || 0) - (Number(sale.changeGiven) || 0));
+    const amountReceivedAtCheckout = Math.max(0, netSaleReceived - directCashReceived);
 
     if (amountReceivedAtCheckout > 0) {
       const saleDate = sale.date || sale.createdAt || new Date().toISOString();
@@ -2482,7 +2870,7 @@ export function getVendorFullLedger(
     }
 
     // Add direct customer payments linked to this sale
-    for (const custPay of custEntries.filter(e => (e.referenceId === sale.id || e.billNumber === sale.id) && e.type === 'payment_received')) {
+    for (const custPay of custEntries.filter(e => (e.referenceId === sale.id || e.billNumber === sale.id) && e.type === 'payment_received' && !e.id?.startsWith('CLE-CR-') && !e.id?.startsWith('CLE-VR-'))) {
       const alreadyInRawRows = rawRows.some(r => r.id === custPay.id || r.referenceId === custPay.id);
       if (!alreadyInRawRows) {
         rawRows.push({
@@ -2502,9 +2890,11 @@ export function getVendorFullLedger(
     }
   }
 
-  // 5. Standalone customer payments received not tied to sales
+  // 5. Standalone customer payments received not tied to sales (excluding synthetic return entries)
   const standaloneCustPayments = custEntries.filter(e => 
     e.type === 'payment_received' && 
+    !e.id?.startsWith('CLE-CR-') &&
+    !e.id?.startsWith('CLE-VR-') &&
     (!e.referenceId || !vSales.some(s => s.id === e.referenceId))
   );
   for (const pay of standaloneCustPayments) {
@@ -2526,24 +2916,127 @@ export function getVendorFullLedger(
     }
   }
 
-  // Also include customer returns on vendor sales if not already in vEntries
-  const allCustReturnsForLedger = getStoredCustomerReturns();
-  for (const sale of vSales) {
-    const returnsForSale = allCustReturnsForLedger.filter(r => r.saleId === sale.id);
-    for (const ret of returnsForSale) {
-      const hasVLE = vEntries.some(e => e.referenceId === ret.id || e.billNumber === ret.returnNumber || e.id === `VLE-CR-${ret.id}`);
-      if (!hasVLE && ret.totalRefundAmount > 0) {
+  // 5.1. Ensure all Vendor Purchase Returns (Debit Notes & Cash Refunds) are properly represented
+  const allVendorReturns = getStoredVendorReturns();
+  const returnsForVendor = allVendorReturns.filter(vr => 
+    (vr.vendorId && matchedVendorIds.has(vr.vendorId)) || 
+    (vNameNorm && vr.vendorName && normalizeEntityName(vr.vendorName) === vNameNorm)
+  );
+
+  for (const vr of returnsForVendor) {
+    const vrDate = vr.date || vr.createdAt || new Date().toISOString();
+    const isCashSettled = vr.settlementMethod === 'cash_refund' || vr.settlementMethod === 'bank_refund' || (vr as any).settlementMethod === 'cash';
+    const returnAmt = Number(vr.totalAmount) || 0;
+    if (returnAmt <= 0) continue;
+
+    // Check if Debit Note row is in rawRows
+    const hasDebitNoteRow = rawRows.some(r => 
+      r.id === `VLE-VR-${vr.id}` || 
+      (r.referenceId === vr.id && r.debit === returnAmt && (r.entryCode?.includes('Debit') || r.description?.includes('Return')))
+    );
+
+    if (!hasDebitNoteRow) {
+      rawRows.push({
+        id: `VLE-VR-${vr.id}`,
+        sourceType: 'cash_sent',
+        date: vrDate,
+        entryCode: vr.debitNoteNumber || 'Debit Note',
+        billNumber: vr.returnNumber,
+        referenceId: vr.id,
+        description: `Purchase Return Debit Note #${vr.debitNoteNumber || vr.returnNumber} (${vr.items.map(it => `${it.productName} x${it.quantity}`).join(', ')})${vr.purchaseId ? ` [Ref: ${vr.purchaseId}]` : ''}`,
+        debit: returnAmt,
+        credit: 0,
+        rawObject: vr,
+      });
+    }
+
+    // Check if Cash Refund Received row is in rawRows (when cash settled)
+    if (isCashSettled) {
+      const hasPayRow = rawRows.some(r => 
+        r.id === `VLE-VR-PAY-${vr.id}` || 
+        (r.referenceId === vr.id && r.credit === returnAmt && (r.entryCode?.includes('Refund') || r.description?.includes('refund')))
+      );
+
+      if (!hasPayRow) {
+        const baseMs = parseDateTimestamp(vrDate);
+        const payDate = baseMs > 0 ? new Date(baseMs + 1000).toISOString() : vrDate;
         rawRows.push({
-          id: `vret-${ret.id}`,
-          sourceType: 'adjustment',
-          date: ret.date || ret.createdAt || new Date().toISOString(),
-          entryCode: ret.creditNoteNumber || 'Credit Note',
-          billNumber: ret.returnNumber,
-          referenceId: ret.id,
-          description: `Sales Return Credit Note #${ret.returnNumber} from Vendor (${ret.items.map(it => `${it.productName} x${it.quantity}`).join(', ')}) [Ref: ${ret.saleId || 'Sale'}]`,
+          id: `VLE-VR-PAY-${vr.id}`,
+          sourceType: 'cash_received',
+          date: payDate,
+          entryCode: 'Cash Refund',
+          billNumber: vr.returnNumber,
+          referenceId: vr.id,
+          description: `Cash refund received from supplier for Return #${vr.returnNumber}${vr.purchaseId ? ` [Ref: ${vr.purchaseId}]` : ''}`,
           debit: 0,
-          credit: ret.totalRefundAmount,
-          rawObject: ret,
+          credit: returnAmt,
+          paymentMethod: vr.settlementMethod === 'bank_refund' ? 'Bank Transfer' : 'Cash',
+          rawObject: vr,
+        });
+      }
+    }
+  }
+
+  // 5.2. Ensure all Counterparty Customer Sales Returns (Credit Notes & Cash Refunds Paid) are properly represented
+  const allCustReturnsForLedger = getStoredCustomerReturns();
+  const custReturnsForVendor = allCustReturnsForLedger.filter(cr => {
+    const crCustNorm = normalizeEntityName(cr.customerName);
+    return (cr.saleId && vSales.some(s => s.id === cr.saleId)) ||
+      (cr.customerId && (matchedCustomerIds.has(cr.customerId) || matchedVendorIds.has(cr.customerId))) ||
+      (crCustNorm && (crCustNorm === vNameNorm || (cNameNorm && crCustNorm === cNameNorm)));
+  });
+
+  for (const cr of custReturnsForVendor) {
+    const crDate = cr.date || cr.createdAt || new Date().toISOString();
+    const isCashSettled = cr.refundMethod === 'cash_refund' || cr.refundMethod === 'bank_refund' || (cr as any).refundMethod === 'cash';
+    const refundAmt = Number(cr.totalRefundAmount) || 0;
+    if (refundAmt <= 0) continue;
+
+    // Check if Credit Note row (what we owe counterparty for returned item) is in rawRows
+    const hasCreditNoteRow = rawRows.some(r =>
+      r.id === `VLE-CR-${cr.id}` ||
+      r.id === `CLE-CR-${cr.id}` ||
+      (r.referenceId === cr.id && r.credit === refundAmt && !r.id?.includes('PAY'))
+    );
+
+    if (!hasCreditNoteRow) {
+      rawRows.push({
+        id: `VLE-CR-${cr.id}`,
+        sourceType: 'adjustment',
+        date: crDate,
+        entryCode: cr.creditNoteNumber || 'Credit Note',
+        billNumber: cr.returnNumber,
+        referenceId: cr.id,
+        description: `Sales Return Credit Note #${cr.returnNumber} from Vendor (${cr.items.map(it => `${it.productName} x${it.quantity}`).join(', ')})${cr.saleId ? ` [Ref: ${cr.saleId}]` : ''}`,
+        debit: 0,
+        credit: refundAmt,
+        rawObject: cr,
+      });
+    }
+
+    // Check if Cash Refund Paid row (cash paid back to counterparty) is in rawRows
+    if (isCashSettled) {
+      const hasPayRow = rawRows.some(r =>
+        r.id === `VLE-CR-PAY-${cr.id}` ||
+        r.id === `CLE-CR-PAY-${cr.id}` ||
+        (r.referenceId === cr.id && r.debit === refundAmt && (r.id?.includes('PAY') || r.entryCode?.includes('Refund') || r.description?.toLowerCase().includes('refund')))
+      );
+
+      if (!hasPayRow) {
+        const baseMs = parseDateTimestamp(crDate);
+        const payDate = baseMs > 0 ? new Date(baseMs + 1000).toISOString() : crDate;
+        rawRows.push({
+          id: `VLE-CR-PAY-${cr.id}`,
+          sourceType: 'cash_sent',
+          date: payDate,
+          entryCode: 'Cash Refund',
+          billNumber: cr.returnNumber,
+          referenceId: cr.id,
+          description: `Cash refund paid to vendor for Return #${cr.returnNumber}${cr.saleId ? ` [Ref: ${cr.saleId}]` : ''}`,
+          debit: refundAmt,
+          credit: 0,
+          paymentMethod: cr.refundMethod === 'bank_refund' ? 'Bank Transfer' : 'Cash',
+          rawObject: cr,
         });
       }
     }
@@ -2556,6 +3049,10 @@ export function getVendorFullLedger(
     if (timeA !== timeB && !isNaN(timeA) && !isNaN(timeB)) {
       return timeA - timeB;
     }
+
+    // Tiebreaker: Return Note (VR or CR) strictly before its cash refund on the same date/timestamp
+    if ((a.id.includes('VR') || a.id.includes('CR')) && !a.id.includes('PAY') && b.id.includes('PAY')) return -1;
+    if ((b.id.includes('VR') || b.id.includes('CR')) && !b.id.includes('PAY') && a.id.includes('PAY')) return 1;
 
     const priority: Record<string, number> = {
       opening_balance: 1,
@@ -2656,7 +3153,13 @@ export function updateSaleAndUpdateAll(
   });
 
   // 2. Update Sales List
-  const isCredit = editedSale.paymentType === 'credit' || editedSale.paymentStatus === 'credit' || (typeof editedSale.paymentMethod === 'string' && editedSale.paymentMethod.toLowerCase() === 'credit');
+  const netEditedReceived = Math.max(0, (Number(editedSale.amountReceived) || 0) - (Number(editedSale.changeGiven) || 0));
+  const isCredit = netEditedReceived <= 0 && (
+    editedSale.paymentType === 'credit' ||
+    editedSale.paymentStatus === 'credit' ||
+    (typeof editedSale.paymentMethod === 'string' && editedSale.paymentMethod.toLowerCase() === 'credit') ||
+    (Number(editedSale.balanceDue) >= Number(editedSale.totalAmount) && Number(editedSale.totalAmount) > 0)
+  );
   const sanitizedSale: Sale = {
     ...editedSale,
     amountReceived: isCredit ? 0 : editedSale.amountReceived,
@@ -2956,14 +3459,16 @@ export function recordCashEntryAndUpdateAll(
   const numAmt = Number(entryData.amount ?? (isSent ? entryData.debit : entryData.credit) ?? 0);
   const refClean = (entryData.referenceId || entryData.billNumber || '').trim().toLowerCase();
 
-  // Double-submission guard: prevent duplicate entry within 10 seconds or identical reference
+  // Double-submission guard: prevent accidental double-click duplicate within 10 seconds
   const existingRecent = currentLedger.find(e => {
     if (e.vendorId !== entryData.vendorId || e.type !== entryData.type) return false;
     const eAmt = Number(e.amount ?? (isSent ? e.debit : e.credit) ?? 0);
     if (Math.abs(eAmt - numAmt) > 0.01) return false;
-    if (refClean && (e.referenceId?.toLowerCase() === refClean || e.billNumber?.toLowerCase() === refClean)) return true;
     const timeDiff = Math.abs(new Date(e.createdAt || e.date).getTime() - Date.now());
-    if (timeDiff < 10000) return true;
+    if (timeDiff < 10000) {
+      const eRef = (e.referenceId || e.billNumber || '').trim().toLowerCase();
+      if (!refClean || !eRef || eRef === refClean) return true;
+    }
     return false;
   });
 
@@ -3090,16 +3595,19 @@ export function deleteCashEntryAndUpdateAll(
     const payAmount = Number(existing.credit ?? existing.amount ?? 0);
     let saleChanged = false;
     updatedSales = updatedSales.map(s => {
-      if (s.id === existing.referenceId && s.isVendorSale) {
+      if (s.id === existing.referenceId) {
         saleChanged = true;
-        const reversedReceived = Math.max(0, (s.amountReceived || 0) - payAmount);
+        const reversedReceived = Math.max(0, roundCurrency(subtractFinancial(s.amountReceived || 0, payAmount)));
         const totalToPay = s.netAmount !== undefined ? s.netAmount : s.totalAmount;
-        const newBalance = Math.max(0, totalToPay - reversedReceived);
+        const newBalance = Math.max(0, roundCurrency(subtractFinancial(totalToPay, reversedReceived)));
         return {
           ...s,
           amountReceived: reversedReceived,
           balanceDue: newBalance,
+          netBalanceDue: newBalance,
           paymentStatus: newBalance <= 0 ? ('paid' as const) : (reversedReceived > 0 ? ('partial' as const) : ('credit' as const)),
+          paymentType: newBalance <= 0 ? ('cash' as const) : (reversedReceived > 0 ? ('partial' as const) : ('credit' as const)),
+          paymentMethod: reversedReceived > 0 ? (s.paymentMethod && s.paymentMethod.toLowerCase() !== 'credit' ? s.paymentMethod : 'Cash') : 'Credit',
           updatedAt: new Date().toISOString(),
         };
       }
@@ -4176,6 +4684,7 @@ export function recordCustomerReturnAndUpdateInventory(
   updatedCustomers: Customer[];
   updatedLedger: CustomerLedgerEntry[];
   updatedSales: Sale[];
+  updatedVendorLedger?: VendorLedgerEntry[];
 } {
   const stockLogs = getStoredStockLogs();
   const now = new Date().toISOString();
@@ -4240,7 +4749,7 @@ export function recordCustomerReturnAndUpdateInventory(
   // 4. Customer Ledger entry for Credit Note
   let updatedLedger = [...currentLedger];
   if (returnDoc.customerId) {
-    const existingEntryIndex = updatedLedger.findIndex(e => e.referenceId === returnDoc.id);
+    const existingEntryIndex = updatedLedger.findIndex(e => e.referenceId === returnDoc.id && e.id !== `CLE-CR-PAY-${returnDoc.id}`);
     const ledgerEntry: CustomerLedgerEntry = {
       id: `CLE-CR-${returnDoc.id}`,
       customerId: returnDoc.customerId,
@@ -4265,19 +4774,64 @@ export function recordCustomerReturnAndUpdateInventory(
     } else {
       updatedLedger.push(ledgerEntry);
     }
+
+    // 4.1. If refund was given in cash / bank, also record Cash Refund Paid entry so customer balance correctly nets to zero
+    const isCashSettled = returnDoc.refundMethod === 'cash_refund' || returnDoc.refundMethod === 'bank_refund' || (returnDoc as any).refundMethod === 'cash';
+    if (isCashSettled && returnDoc.totalRefundAmount > 0) {
+      const payEntryId = `CLE-CR-PAY-${returnDoc.id}`;
+      const existingPayIndex = updatedLedger.findIndex(e => e.id === payEntryId || e.referenceId === `PAY-${returnDoc.id}`);
+      const baseMs = parseDateTimestamp(returnDoc.date || now);
+      const payDate = baseMs > 0 ? new Date(baseMs + 1000).toISOString() : now;
+
+      const cashRefundEntry: CustomerLedgerEntry = {
+        id: payEntryId,
+        customerId: returnDoc.customerId,
+        customerName: returnDoc.customerName,
+        date: payDate,
+        type: 'cash_refund',
+        entryCode: 'Cash Refund',
+        billNumber: returnDoc.returnNumber,
+        referenceId: returnDoc.id,
+        description: `Cash refund paid to customer for Return #${returnDoc.returnNumber}${returnDoc.saleId ? ` [Ref: ${returnDoc.saleId}]` : ''}`,
+        debit: returnDoc.totalRefundAmount,
+        credit: 0,
+        amount: returnDoc.totalRefundAmount,
+        paymentMethod: returnDoc.refundMethod === 'bank_refund' ? 'Bank Transfer' : 'Cash',
+        receiptNumber: returnDoc.returnNumber,
+        notes: returnDoc.notes,
+        createdAt: payDate,
+        updatedAt: now,
+      };
+
+      if (existingPayIndex >= 0) {
+        updatedLedger[existingPayIndex] = cashRefundEntry;
+      } else {
+        updatedLedger.push(cashRefundEntry);
+      }
+    } else {
+      updatedLedger = updatedLedger.filter(e => e.id !== `CLE-CR-PAY-${returnDoc.id}` && e.referenceId !== `PAY-${returnDoc.id}`);
+    }
   }
 
-  // 4.5. Also synchronize Vendor Ledger if the returned sale belongs to a Vendor
+  // 4.5. Also synchronize Vendor Ledger if the returned sale or customer is linked to a Vendor
   const salesToSyncForVendorCheck = currentSales.length > 0 ? currentSales : getStoredSales();
   const targetSaleForVendor = salesToSyncForVendorCheck.find(s => s.id === returnDoc.saleId);
-  const vendorIdForReturn = targetSaleForVendor?.vendorId || (targetSaleForVendor?.isVendorSale ? targetSaleForVendor.customerId : undefined);
+  const allStoredVendors = getStoredVendors();
+  const returnCustomerObj = currentCustomers.find(c => c.id === returnDoc.customerId) ||
+    (returnDoc.customerName ? currentCustomers.find(c => normalizeEntityName(c.name) === normalizeEntityName(returnDoc.customerName)) : undefined);
+  const matchedVendorForReturn =
+    (targetSaleForVendor?.vendorId ? allStoredVendors.find(v => v.id === targetSaleForVendor.vendorId) : undefined) ||
+    (targetSaleForVendor?.isVendorSale && targetSaleForVendor?.customerId ? allStoredVendors.find(v => v.id === targetSaleForVendor.customerId) : undefined) ||
+    findMatchingVendorForCustomer(returnCustomerObj || ({ id: returnDoc.customerId || '', name: returnDoc.customerName || '' } as Customer), allStoredVendors);
+  const vendorIdForReturn = matchedVendorForReturn?.id || targetSaleForVendor?.vendorId || (targetSaleForVendor?.isVendorSale ? targetSaleForVendor.customerId : undefined);
+  let updatedVendorLedger: VendorLedgerEntry[] | undefined = undefined;
   if (vendorIdForReturn && returnDoc.totalRefundAmount > 0) {
     const currentVendorLedger = getStoredVendorLedger();
-    const existingVendorEntryIndex = currentVendorLedger.findIndex(e => e.referenceId === returnDoc.id || e.billNumber === returnDoc.returnNumber || e.id === `VLE-CR-${returnDoc.id}`);
+    const existingVendorEntryIndex = currentVendorLedger.findIndex(e => (e.referenceId === returnDoc.id || e.billNumber === returnDoc.returnNumber || e.id === `VLE-CR-${returnDoc.id}`) && e.id !== `VLE-CR-PAY-${returnDoc.id}`);
     const vendorLedgerEntry: VendorLedgerEntry = {
       id: `VLE-CR-${returnDoc.id}`,
       vendorId: vendorIdForReturn,
-      vendorName: targetSaleForVendor?.vendorName || returnDoc.customerName,
+      vendorName: matchedVendorForReturn?.businessName || targetSaleForVendor?.vendorName || returnDoc.customerName,
       date: returnDoc.date || now,
       type: 'adjustment',
       entryCode: returnDoc.creditNoteNumber || 'Credit Note',
@@ -4293,12 +4847,49 @@ export function recordCustomerReturnAndUpdateInventory(
       updatedAt: now,
     };
 
-    let updatedVendorLedger = [...currentVendorLedger];
+    updatedVendorLedger = [...currentVendorLedger];
     if (existingVendorEntryIndex >= 0) {
       updatedVendorLedger[existingVendorEntryIndex] = vendorLedgerEntry;
     } else {
       updatedVendorLedger.push(vendorLedgerEntry);
     }
+
+    const isCashSettled = returnDoc.refundMethod === 'cash_refund' || returnDoc.refundMethod === 'bank_refund' || (returnDoc as any).refundMethod === 'cash';
+    if (isCashSettled) {
+      const payEntryId = `VLE-CR-PAY-${returnDoc.id}`;
+      const existingPayIndex = updatedVendorLedger.findIndex(e => e.id === payEntryId);
+      const baseMs = parseDateTimestamp(returnDoc.date || now);
+      const payDate = baseMs > 0 ? new Date(baseMs + 1000).toISOString() : now;
+
+      const vendorCashRefundEntry: VendorLedgerEntry = {
+        id: payEntryId,
+        vendorId: vendorIdForReturn,
+        vendorName: matchedVendorForReturn?.businessName || targetSaleForVendor?.vendorName || returnDoc.customerName,
+        date: payDate,
+        type: 'cash_sent',
+        entryCode: 'Cash Refund',
+        billNumber: returnDoc.returnNumber,
+        referenceId: returnDoc.id,
+        description: `Cash refund paid to vendor for Return #${returnDoc.returnNumber}${returnDoc.saleId ? ` [Ref: ${returnDoc.saleId}]` : ''}`,
+        debit: returnDoc.totalRefundAmount,
+        credit: 0,
+        amount: returnDoc.totalRefundAmount,
+        paymentMethod: returnDoc.refundMethod === 'bank_refund' ? 'Bank Transfer' : 'Cash',
+        receiptNumber: returnDoc.returnNumber,
+        notes: returnDoc.notes,
+        createdAt: payDate,
+        updatedAt: now,
+      };
+
+      if (existingPayIndex >= 0) {
+        updatedVendorLedger[existingPayIndex] = vendorCashRefundEntry;
+      } else {
+        updatedVendorLedger.push(vendorCashRefundEntry);
+      }
+    } else {
+      updatedVendorLedger = updatedVendorLedger.filter(e => e.id !== `VLE-CR-PAY-${returnDoc.id}`);
+    }
+
     saveStoredVendorLedger(updatedVendorLedger);
   }
 
@@ -4319,6 +4910,7 @@ export function recordCustomerReturnAndUpdateInventory(
     updatedCustomers,
     updatedLedger,
     updatedSales,
+    updatedVendorLedger,
   };
 }
 
@@ -4338,6 +4930,7 @@ export function deleteCustomerReturnAndUpdateAll(
   updatedCustomers: Customer[];
   updatedLedger: CustomerLedgerEntry[];
   updatedSales: Sale[];
+  updatedVendorLedger?: VendorLedgerEntry[];
 } {
   const returnToDelete = currentReturns.find(r => r.id === returnId);
   if (!returnToDelete) {
@@ -4346,7 +4939,11 @@ export function deleteCustomerReturnAndUpdateAll(
     
     // Clean up linked vendor ledger entry if any
     const currentVendorLedgerForDel = getStoredVendorLedger();
-    const updatedVendorLedgerForDel = currentVendorLedgerForDel.filter(e => e.referenceId !== returnId && e.id !== `VLE-CR-${returnId}`);
+    const updatedVendorLedgerForDel = currentVendorLedgerForDel.filter(e =>
+      e.referenceId !== returnId &&
+      e.id !== `VLE-CR-${returnId}` &&
+      e.id !== `VLE-CR-PAY-${returnId}`
+    );
     saveStoredVendorLedger(updatedVendorLedgerForDel);
 
     return {
@@ -4355,6 +4952,7 @@ export function deleteCustomerReturnAndUpdateAll(
       updatedCustomers: currentCustomers,
       updatedLedger: currentLedger,
       updatedSales,
+      updatedVendorLedger: updatedVendorLedgerForDel,
     };
   }
 
@@ -4404,7 +5002,12 @@ export function deleteCustomerReturnAndUpdateAll(
   });
 
   const updatedReturns = currentReturns.filter(r => r.id !== returnId);
-  const updatedLedger = currentLedger.filter(e => e.referenceId !== returnId && e.billNumber !== returnToDelete.returnNumber);
+  const updatedLedger = currentLedger.filter(e => 
+    e.referenceId !== returnId && 
+    e.billNumber !== returnToDelete.returnNumber &&
+    e.id !== `CLE-CR-${returnId}` &&
+    e.id !== `CLE-CR-PAY-${returnId}`
+  );
 
   // Restore customer total purchases
   const updatedCustomers = currentCustomers.map(cust => {
@@ -4431,7 +5034,12 @@ export function deleteCustomerReturnAndUpdateAll(
 
   // Clean up linked vendor ledger entry if any
   const currentVendorLedgerForDel = getStoredVendorLedger();
-  const updatedVendorLedgerForDel = currentVendorLedgerForDel.filter(e => e.referenceId !== returnId && e.billNumber !== returnToDelete.returnNumber && e.id !== `VLE-CR-${returnId}`);
+  const updatedVendorLedgerForDel = currentVendorLedgerForDel.filter(e => 
+    e.referenceId !== returnId && 
+    e.billNumber !== returnToDelete.returnNumber && 
+    e.id !== `VLE-CR-${returnId}` &&
+    e.id !== `VLE-CR-PAY-${returnId}`
+  );
   saveStoredVendorLedger(updatedVendorLedgerForDel);
 
   return {
@@ -4440,6 +5048,7 @@ export function deleteCustomerReturnAndUpdateAll(
     updatedCustomers,
     updatedLedger,
     updatedSales,
+    updatedVendorLedger: updatedVendorLedgerForDel,
   };
 }
 
@@ -4464,6 +5073,7 @@ export function recordVendorReturnAndUpdateInventory(
   updatedVendors: Vendor[];
   updatedLedger: VendorLedgerEntry[];
   updatedPurchases: Purchase[];
+  updatedCustomerLedger?: CustomerLedgerEntry[];
 } {
   const stockLogs = getStoredStockLogs();
   const now = new Date().toISOString();
@@ -4516,7 +5126,7 @@ export function recordVendorReturnAndUpdateInventory(
   // 3. Vendor Ledger Entry for Debit Note
   let updatedLedger = [...currentLedger];
   if (returnDoc.vendorId) {
-    const existingEntryIndex = updatedLedger.findIndex(e => e.referenceId === returnDoc.id);
+    const existingEntryIndex = updatedLedger.findIndex(e => (e.referenceId === returnDoc.id || e.id === `VLE-VR-${returnDoc.id}`) && e.id !== `VLE-VR-PAY-${returnDoc.id}`);
     const ledgerEntry: VendorLedgerEntry = {
       id: `VLE-VR-${returnDoc.id}`,
       vendorId: returnDoc.vendorId,
@@ -4542,6 +5152,116 @@ export function recordVendorReturnAndUpdateInventory(
     } else {
       updatedLedger.push(ledgerEntry);
     }
+
+    // 3.1. If settlement was received in cash / bank, also record Cash Refund Received entry so vendor balance correctly nets to zero
+    const isCashSettled = returnDoc.settlementMethod === 'cash_refund' || returnDoc.settlementMethod === 'bank_refund' || (returnDoc as any).settlementMethod === 'cash';
+    if (isCashSettled && returnDoc.totalAmount > 0) {
+      const payEntryId = `VLE-VR-PAY-${returnDoc.id}`;
+      const existingPayIndex = updatedLedger.findIndex(e => e.id === payEntryId || e.referenceId === `PAY-${returnDoc.id}`);
+      const baseMs = parseDateTimestamp(returnDoc.date || now);
+      const payDate = baseMs > 0 ? new Date(baseMs + 1000).toISOString() : now;
+
+      const vendorCashRefundEntry: VendorLedgerEntry = {
+        id: payEntryId,
+        vendorId: returnDoc.vendorId,
+        vendorName: returnDoc.vendorName,
+        date: payDate,
+        type: 'cash_received',
+        entryCode: 'Cash Refund',
+        billNumber: returnDoc.returnNumber,
+        referenceId: returnDoc.id,
+        description: `Cash refund received from supplier for Purchase Return #${returnDoc.debitNoteNumber || returnDoc.returnNumber}${returnDoc.purchaseId ? ` [Ref: ${returnDoc.purchaseId}]` : ''}`,
+        debit: 0,
+        credit: returnDoc.totalAmount,
+        amount: returnDoc.totalAmount,
+        paymentMethod: returnDoc.settlementMethod === 'bank_refund' ? 'Bank Transfer' : 'Cash',
+        receiptNumber: returnDoc.debitNoteNumber || returnDoc.returnNumber,
+        notes: returnDoc.notes,
+        createdAt: payDate,
+        updatedAt: now,
+      };
+
+      if (existingPayIndex >= 0) {
+        updatedLedger[existingPayIndex] = vendorCashRefundEntry;
+      } else {
+        updatedLedger.push(vendorCashRefundEntry);
+      }
+    } else {
+      updatedLedger = updatedLedger.filter(e => e.id !== `VLE-VR-PAY-${returnDoc.id}` && e.referenceId !== `PAY-${returnDoc.id}`);
+    }
+  }
+
+  // 3.5. Also synchronize Customer Ledger if this vendor has a linked or matching customer account
+  const allCustsForSync = getStoredCustomers();
+  const targetVendorForSync = currentVendors.find(v => v.id === returnDoc.vendorId) || { id: returnDoc.vendorId, businessName: returnDoc.vendorName } as any;
+  const matchingCustomerForSync = findMatchingCustomerForVendor(targetVendorForSync, allCustsForSync);
+  let updatedCustLedger: CustomerLedgerEntry[] | undefined = undefined;
+  if (matchingCustomerForSync && returnDoc.totalAmount > 0) {
+    const currentCustomerLedger = getStoredCustomerLedger();
+    const existingCustEntryIndex = currentCustomerLedger.findIndex(e => (e.referenceId === returnDoc.id || e.billNumber === returnDoc.returnNumber || e.id === `CLE-VR-${returnDoc.id}`) && e.id !== `CLE-VR-PAY-${returnDoc.id}`);
+    const custLedgerEntry: CustomerLedgerEntry = {
+      id: `CLE-VR-${returnDoc.id}`,
+      customerId: matchingCustomerForSync.id,
+      customerName: matchingCustomerForSync.name,
+      date: returnDoc.date || now,
+      type: 'adjustment',
+      entryCode: returnDoc.debitNoteNumber || 'Debit Note',
+      billNumber: returnDoc.returnNumber,
+      referenceId: returnDoc.id,
+      description: `Purchase Return Debit Note #${returnDoc.debitNoteNumber || returnDoc.returnNumber} to Supplier (${returnDoc.items.map(it => `${it.productName} x${it.quantity}`).join(', ')})${returnDoc.purchaseId ? ` [Ref: ${returnDoc.purchaseId}]` : ''}`,
+      debit: returnDoc.totalAmount,
+      credit: 0,
+      amount: returnDoc.totalAmount,
+      receiptNumber: returnDoc.debitNoteNumber || returnDoc.returnNumber,
+      notes: returnDoc.notes,
+      createdAt: returnDoc.createdAt || now,
+      updatedAt: now,
+    };
+
+    updatedCustLedger = [...currentCustomerLedger];
+    if (existingCustEntryIndex >= 0) {
+      updatedCustLedger[existingCustEntryIndex] = custLedgerEntry;
+    } else {
+      updatedCustLedger.push(custLedgerEntry);
+    }
+
+    const isCashSettled = returnDoc.settlementMethod === 'cash_refund' || returnDoc.settlementMethod === 'bank_refund' || (returnDoc as any).settlementMethod === 'cash';
+    if (isCashSettled) {
+      const payEntryId = `CLE-VR-PAY-${returnDoc.id}`;
+      const existingPayIndex = updatedCustLedger.findIndex(e => e.id === payEntryId);
+      const baseMs = parseDateTimestamp(returnDoc.date || now);
+      const payDate = baseMs > 0 ? new Date(baseMs + 1000).toISOString() : now;
+
+      const custCashRefundEntry: CustomerLedgerEntry = {
+        id: payEntryId,
+        customerId: matchingCustomerForSync.id,
+        customerName: matchingCustomerForSync.name,
+        date: payDate,
+        type: 'payment_received',
+        entryCode: 'Cash Refund',
+        billNumber: returnDoc.returnNumber,
+        referenceId: returnDoc.id,
+        description: `Cash refund received from supplier for Return #${returnDoc.returnNumber}${returnDoc.purchaseId ? ` [Ref: ${returnDoc.purchaseId}]` : ''}`,
+        debit: 0,
+        credit: returnDoc.totalAmount,
+        amount: returnDoc.totalAmount,
+        paymentMethod: returnDoc.settlementMethod === 'bank_refund' ? 'Bank Transfer' : 'Cash',
+        receiptNumber: returnDoc.debitNoteNumber || returnDoc.returnNumber,
+        notes: returnDoc.notes,
+        createdAt: payDate,
+        updatedAt: now,
+      };
+
+      if (existingPayIndex >= 0) {
+        updatedCustLedger[existingPayIndex] = custCashRefundEntry;
+      } else {
+        updatedCustLedger.push(custCashRefundEntry);
+      }
+    } else {
+      updatedCustLedger = updatedCustLedger.filter(e => e.id !== `CLE-VR-PAY-${returnDoc.id}`);
+    }
+
+    saveStoredCustomerLedger(updatedCustLedger);
   }
 
   // 4. Synchronize Purchases
@@ -4561,6 +5281,7 @@ export function recordVendorReturnAndUpdateInventory(
     updatedVendors: currentVendors,
     updatedLedger,
     updatedPurchases,
+    updatedCustomerLedger: updatedCustLedger,
   };
 }
 
@@ -4580,17 +5301,29 @@ export function deleteVendorReturnAndUpdateAll(
   updatedVendors: Vendor[];
   updatedLedger: VendorLedgerEntry[];
   updatedPurchases: Purchase[];
+  updatedCustomerLedger?: CustomerLedgerEntry[];
 } {
   const returnToDelete = currentReturns.find(r => r.id === returnId);
   if (!returnToDelete) {
     const purchasesToSync = currentPurchases.length > 0 ? currentPurchases : getStoredPurchases();
     const updatedPurchases = syncPurchasesWithReturns(purchasesToSync, currentReturns);
+
+    // Clean up linked customer ledger entry if any
+    const currentCustLedgerForDel = getStoredCustomerLedger();
+    const updatedCustLedgerForDel = currentCustLedgerForDel.filter(e => 
+      e.referenceId !== returnId && 
+      e.id !== `CLE-VR-${returnId}` && 
+      e.id !== `CLE-VR-PAY-${returnId}`
+    );
+    saveStoredCustomerLedger(updatedCustLedgerForDel);
+
     return {
       updatedProducts: currentProducts,
       updatedReturns: currentReturns,
       updatedVendors: currentVendors,
       updatedLedger: currentLedger,
       updatedPurchases,
+      updatedCustomerLedger: updatedCustLedgerForDel,
     };
   }
 
@@ -4640,7 +5373,12 @@ export function deleteVendorReturnAndUpdateAll(
   });
 
   const updatedReturns = currentReturns.filter(r => r.id !== returnId);
-  const updatedLedger = currentLedger.filter(e => e.referenceId !== returnId && e.billNumber !== returnToDelete.returnNumber);
+  const updatedLedger = currentLedger.filter(e => 
+    e.referenceId !== returnId && 
+    e.billNumber !== returnToDelete.returnNumber &&
+    e.id !== `VLE-VR-${returnId}` &&
+    e.id !== `VLE-VR-PAY-${returnId}`
+  );
 
   // Synchronize Purchases
   const purchasesToSync = currentPurchases.length > 0 ? currentPurchases : getStoredPurchases();
@@ -4653,12 +5391,23 @@ export function deleteVendorReturnAndUpdateAll(
   saveStoredVendorLedger(updatedLedger);
   saveStoredPurchases(updatedPurchases);
 
+  // Clean up linked customer ledger entry if any
+  const currentCustLedgerForDel = getStoredCustomerLedger();
+  const updatedCustLedgerForDel = currentCustLedgerForDel.filter(e =>
+    e.referenceId !== returnId &&
+    e.billNumber !== returnToDelete.returnNumber &&
+    e.id !== `CLE-VR-${returnId}` &&
+    e.id !== `CLE-VR-PAY-${returnId}`
+  );
+  saveStoredCustomerLedger(updatedCustLedgerForDel);
+
   return {
     updatedProducts,
     updatedReturns,
     updatedVendors: currentVendors,
     updatedLedger,
     updatedPurchases,
+    updatedCustomerLedger: updatedCustLedgerForDel,
   };
 }
 
