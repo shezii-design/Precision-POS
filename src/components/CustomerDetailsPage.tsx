@@ -654,7 +654,16 @@ export const CustomerDetailsPage: React.FC<CustomerDetailsPageProps> = ({
           </div>
 
           <div className="pt-3 border-t border-black/5 flex items-center justify-between text-xs font-bold">
-            <span className="opacity-70">Opening Bal: {formatPKR(currentCustomer.openingBalance || 0)}</span>
+            {(() => {
+              const openRow = ledgerRows.find(r => r.sourceType === 'opening_balance');
+              const openNet = openRow
+                ? (Number(openRow.debit) || 0) - (Number(openRow.credit) || 0)
+                : (currentCustomer.openingBalance || 0);
+              const dirLabel = openNet > 0 ? ' (Dr)' : (openNet < 0 ? ' (Cr)' : '');
+              return (
+                <span className="opacity-70">Opening Bal: {formatPKR(Math.abs(openNet))}{dirLabel}</span>
+              );
+            })()}
             <button
               type="button"
               onClick={() => { setEditingPaymentEntry(null); setShowPaymentModal(true); }}

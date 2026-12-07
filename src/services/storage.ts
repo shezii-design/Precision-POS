@@ -1168,16 +1168,19 @@ export function calculateCustomerNetBalance(
   sales: Sale[] = [],
   ledgerEntries: CustomerLedgerEntry[] = [],
   customerName?: string,
-  vendors: Vendor[] = [],
-  purchases: Purchase[] = [],
-  vendorLedger: VendorLedgerEntry[] = []
+  vendors?: Vendor[],
+  purchases?: Purchase[],
+  vendorLedger?: VendorLedgerEntry[]
 ): number {
   if (!customerId && !customerName) return 0;
+  const resolvedVendors = vendors !== undefined ? vendors : getStoredVendors();
+  const resolvedPurchases = purchases !== undefined ? purchases : getStoredPurchases();
+  const resolvedVendorLedger = vendorLedger !== undefined ? vendorLedger : getStoredVendorLedger();
   const cNameNorm = normalizeEntityName(customerName);
 
   let matchingVendor: Vendor | undefined = undefined;
   if (customerId || customerName) {
-    matchingVendor = findMatchingVendorForCustomer({ id: customerId, name: customerName || '' } as any, vendors);
+    matchingVendor = findMatchingVendorForCustomer({ id: customerId, name: customerName || '' } as any, resolvedVendors);
   }
   const vNameNorm = matchingVendor ? normalizeEntityName(matchingVendor.businessName) : '';
 
@@ -1213,7 +1216,7 @@ export function calculateCustomerNetBalance(
 
   // 2.5 Filter matching vendor ledger entries early so direct sale cash_received entries are not double-subtracted
   const vEntries = matchingVendor
-    ? deduplicateVendorLedger(vendorLedger).filter(e =>
+    ? deduplicateVendorLedger(resolvedVendorLedger).filter(e =>
         (e.vendorId && (matchedVendorIds.has(e.vendorId) || matchedCustomerIds.has(e.vendorId))) ||
         (vNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === vNameNorm) ||
         (cNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === cNameNorm)
@@ -1264,7 +1267,7 @@ export function calculateCustomerNetBalance(
   let vendorCredits = 0;
   let vendorDebits = 0;
   if (matchingVendor) {
-    const vPurchases = purchases.filter(p =>
+    const vPurchases = resolvedPurchases.filter(p =>
       (p.vendorId && (matchedVendorIds.has(p.vendorId) || matchedCustomerIds.has(p.vendorId))) ||
       (p.customerId && matchedCustomerIds.has(p.customerId)) ||
       (p.vendorName && (normalizeEntityName(p.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(p.vendorName) === cNameNorm)))
@@ -1323,11 +1326,24 @@ export function calculateCustomerNetBalance(
     }
   }
 
+  let openBalFromVendorLedger: number | null = null;
+  if (matchingVendor) {
+    const vendorOpenEntry = vEntries.find(e => e.type === 'opening_balance');
+    if (vendorOpenEntry) {
+      const vc = safeFinancialNumber(vendorOpenEntry.credit) || (Number(vendorOpenEntry.amount) > 0 ? safeFinancialNumber(vendorOpenEntry.amount) : 0);
+      const vd = safeFinancialNumber(vendorOpenEntry.debit) || (Number(vendorOpenEntry.amount) < 0 ? Math.abs(safeFinancialNumber(vendorOpenEntry.amount)) : 0);
+      // Vendor Credit (we owe) -> negative customer net; Vendor Debit (they owe us) -> positive customer net
+      openBalFromVendorLedger = subtractFinancial(vd, vc);
+    }
+  }
+
+  const directCustOpening = safeFinancialNumber(openingBalance, 0);
+  const vendorCardOpening = matchingVendor ? -safeFinancialNumber(matchingVendor.openingBalance, 0) : 0;
   const effectiveOpeningBalance = openBalFromLedger !== null 
     ? openBalFromLedger 
-    : (safeFinancialNumber(openingBalance, 0) !== 0 
-        ? safeFinancialNumber(openingBalance, 0) 
-        : (matchingVendor ? Number(matchingVendor.openingBalance) || 0 : 0));
+    : (directCustOpening !== 0 
+        ? directCustOpening 
+        : (openBalFromVendorLedger !== null ? openBalFromVendorLedger : vendorCardOpening));
   const netBalance = addFinancial(
     effectiveOpeningBalance,
     totalInvoicedSales,
@@ -1349,14 +1365,17 @@ export function computeCustomerLedgerRows(
   customer: Customer,
   sales: Sale[] = [],
   ledgerEntries: CustomerLedgerEntry[] = [],
-  vendors: Vendor[] = [],
-  purchases: Purchase[] = [],
-  vendorLedger: VendorLedgerEntry[] = []
+  vendors?: Vendor[],
+  purchases?: Purchase[],
+  vendorLedger?: VendorLedgerEntry[]
 ): ComputedCustomerLedgerRow[] {
   const rows: ComputedCustomerLedgerRow[] = [];
+  const resolvedVendors = vendors !== undefined ? vendors : getStoredVendors();
+  const resolvedPurchases = purchases !== undefined ? purchases : getStoredPurchases();
+  const resolvedVendorLedger = vendorLedger !== undefined ? vendorLedger : getStoredVendorLedger();
   const customerId = customer.id;
   const cNameNorm = normalizeEntityName(customer.name);
-  const matchingVendor = findMatchingVendorForCustomer(customer, vendors);
+  const matchingVendor = findMatchingVendorForCustomer(customer, resolvedVendors);
   const vNameNorm = matchingVendor ? normalizeEntityName(matchingVendor.businessName) : '';
 
   const matchedCustomerIds = new Set<string>();
@@ -1377,7 +1396,7 @@ export function computeCustomerLedgerRows(
 
   // Counterparty Vendor Ledger entries (if customer is also a supplier)
   const matchingVendorEntries = matchingVendor
-    ? deduplicateVendorLedger(vendorLedger).filter(e =>
+    ? deduplicateVendorLedger(resolvedVendorLedger).filter(e =>
         (e.vendorId && (matchedVendorIds.has(e.vendorId) || matchedCustomerIds.has(e.vendorId))) ||
         (vNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === vNameNorm) ||
         (cNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === cNameNorm)
@@ -1386,33 +1405,49 @@ export function computeCustomerLedgerRows(
 
   // 2. Opening Balance row
   const openEntry = directEntries.find(e => e.type === 'opening_balance');
+  const openVendorEntry = matchingVendorEntries.find(e => e.type === 'opening_balance');
   let openDebit = 0;
   let openCredit = 0;
   let openDate = customer.openingBalanceDate || matchingVendor?.openingBalanceDate || customer.createdAt || new Date(Date.now() - 365 * 86400000).toISOString();
+  let fromVendorOpening = false;
 
   if (openEntry) {
     openDebit = Number(openEntry.debit) || (Number(openEntry.amount) > 0 ? Number(openEntry.amount) : 0);
     openCredit = Number(openEntry.credit) || (Number(openEntry.amount) < 0 ? Math.abs(Number(openEntry.amount)) : 0);
     openDate = openEntry.date || openEntry.createdAt || openDate;
-  } else {
-    const rawOpening = (customer.openingBalance !== undefined && customer.openingBalance !== 0) 
-      ? Number(customer.openingBalance) 
-      : (matchingVendor ? Number(matchingVendor.openingBalance) || 0 : 0);
+  } else if (customer.openingBalance !== undefined && Number(customer.openingBalance) !== 0) {
+    const rawOpening = Number(customer.openingBalance) || 0;
     if (rawOpening > 0) openDebit = rawOpening;
     else if (rawOpening < 0) openCredit = Math.abs(rawOpening);
+  } else if (openVendorEntry) {
+    fromVendorOpening = true;
+    // In Vendor Ledger: Credit = We Owe Vendor (-> Credit in Customer Ledger), Debit = Vendor Owes Us (-> Debit in Customer Ledger)
+    openCredit = Number(openVendorEntry.credit) || (Number(openVendorEntry.amount) > 0 ? Number(openVendorEntry.amount) : 0);
+    openDebit = Number(openVendorEntry.debit) || (Number(openVendorEntry.amount) < 0 ? Math.abs(Number(openVendorEntry.amount)) : 0);
+    openDate = openVendorEntry.date || openVendorEntry.createdAt || openDate;
+  } else if (matchingVendor && Number(matchingVendor.openingBalance || 0) !== 0) {
+    fromVendorOpening = true;
+    // Vendor openingBalance > 0 = We Owe Vendor (Credit in Customer Ledger); < 0 = Vendor Owes Us (Debit in Customer Ledger)
+    const rawCustomerOpening = -(Number(matchingVendor.openingBalance) || 0);
+    if (rawCustomerOpening > 0) openDebit = rawCustomerOpening;
+    else if (rawCustomerOpening < 0) openCredit = Math.abs(rawCustomerOpening);
+    openDate = matchingVendor.openingBalanceDate || openDate;
   }
 
-  if (openDebit > 0 || openCredit > 0 || (customer.openingBalance && customer.openingBalance !== 0) || (matchingVendor && matchingVendor.openingBalance !== 0)) {
+  if (openDebit > 0 || openCredit > 0) {
+    const vendorOpenDesc = matchingVendor
+      ? `Opening balance brought forward (from Supplier ${matchingVendor.businessName} - ${openDebit > 0 ? 'Vendor Owes Us' : 'We Owe Vendor'})`
+      : 'Opening balance brought forward';
     rows.push({
       id: openEntry?.id || `open-${customer.id}`,
       sourceType: 'opening_balance',
       date: openDate,
-      entryCode: openEntry?.entryCode || 'Opening Bal',
-      description: openEntry?.description || (matchingVendor ? `Opening balance brought forward (from Supplier ${matchingVendor.businessName})` : 'Opening balance brought forward'),
+      entryCode: openEntry?.entryCode || openVendorEntry?.entryCode || 'Opening Bal',
+      description: openEntry?.description || (fromVendorOpening ? vendorOpenDesc : 'Opening balance brought forward'),
       debit: openDebit,
       credit: openCredit,
       runningBalance: 0,
-      rawObject: openEntry || customer,
+      rawObject: openEntry || (fromVendorOpening ? (openVendorEntry || matchingVendor) : customer),
     });
   }
 
@@ -1550,7 +1585,7 @@ export function computeCustomerLedgerRows(
 
   // 4.5. Counterparty Purchases & Vendor Ledger Entries if matching vendor exists
   if (matchingVendor) {
-    const vPurchases = purchases.filter(p =>
+    const vPurchases = resolvedPurchases.filter(p =>
       (p.vendorId && (matchedVendorIds.has(p.vendorId) || matchedCustomerIds.has(p.vendorId))) ||
       (p.customerId && matchedCustomerIds.has(p.customerId)) ||
       (p.vendorName && (normalizeEntityName(p.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(p.vendorName) === cNameNorm)))
@@ -2675,7 +2710,7 @@ export function getVendorFullLedger(
       sourceType: 'opening_balance',
       date: openDate,
       entryCode: openEntry?.entryCode || 'Opening',
-      description: openEntry?.description || 'Opening Balance (Initial Amount We Owe)',
+      description: openEntry?.description || (openDebit > 0 ? 'Opening Balance (Initial Amount Vendor Owes Us)' : 'Opening Balance (Initial Amount We Owe)'),
       debit: openDebit,
       credit: openCredit,
       rawObject: openEntry || vendor,

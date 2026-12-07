@@ -463,7 +463,10 @@ export function calculateBalanceSheetSnapshot(params: {
       c.openingBalance || 0,
       sales,
       customerLedger,
-      c.name
+      c.name,
+      vendors,
+      purchases,
+      vendorLedger
     );
     if (bal > 0) {
       totalReceivables = addFinancial(totalReceivables, bal);
@@ -482,7 +485,9 @@ export function calculateBalanceSheetSnapshot(params: {
       purchases,
       sales,
       vendorLedger,
-      v.businessName
+      v.businessName,
+      customers,
+      customerLedger
     );
     if (bal > 0) {
       totalPayables = addFinancial(totalPayables, bal);

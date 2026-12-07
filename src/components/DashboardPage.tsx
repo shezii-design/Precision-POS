@@ -558,7 +558,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         c.openingBalance || 0,
         sales,
         customerLedger,
-        c.name
+        c.name,
+        vendors,
+        purchases,
+        vendorLedger
       );
       return { customer: c, balance: bal };
     });
@@ -571,7 +574,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         purchases,
         sales,
         vendorLedger,
-        v.businessName
+        v.businessName,
+        customers,
+        customerLedger
       );
       return { vendor: v, balance: bal };
     });
