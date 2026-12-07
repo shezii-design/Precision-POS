@@ -7,7 +7,10 @@ import {
   Product, 
   Sale, 
   CustomerLedgerEntry, 
-  ComputedCustomerLedgerRow 
+  ComputedCustomerLedgerRow,
+  Vendor,
+  Purchase,
+  VendorLedgerEntry
 } from '../types';
 import { 
   formatPKR 
@@ -15,12 +18,13 @@ import {
 import { 
   computeCustomerLedgerRows, 
   calculateCustomerNetBalance, 
+  findMatchingVendorForCustomer,
   saveCompanyMachineAndSyncInventory, 
   deleteCompanyMachine, 
   recordCustomerPaymentAndUpdateAll, 
   updateCustomerPaymentAndUpdateAll, 
   deleteCustomerPaymentAndUpdateAll, 
-  saveCustomer 
+  saveCustomer
 } from '../services/storage';
 import { CustomerPaymentModal } from './CustomerPaymentModal';
 import { CompanyMachineModal } from './CompanyMachineModal';
@@ -70,6 +74,9 @@ interface CustomerDetailsPageProps {
   sales: Sale[];
   customerLedger: CustomerLedgerEntry[];
   allCustomers: Customer[];
+  vendors?: Vendor[];
+  purchases?: Purchase[];
+  vendorLedger?: VendorLedgerEntry[];
   onOpenNewSaleForCustomer?: (customerId: string, presetItems?: InitialSaleItemPreset[]) => void;
   onUpdateCustomers: (customers: Customer[]) => void;
   onUpdateLedger: (ledger: CustomerLedgerEntry[]) => void;
@@ -91,6 +98,9 @@ export const CustomerDetailsPage: React.FC<CustomerDetailsPageProps> = ({
   sales = [],
   customerLedger = [],
   allCustomers = [],
+  vendors = [],
+  purchases = [],
+  vendorLedger = [],
   onOpenNewSaleForCustomer,
   onUpdateCustomers,
   onUpdateLedger,
@@ -120,28 +130,45 @@ export const CustomerDetailsPage: React.FC<CustomerDetailsPageProps> = ({
   const [machineSearchTerm, setMachineSearchTerm] = useState<string>('');
   const [ledgerSortOrder, setLedgerSortOrder] = useState<'statement' | 'recent'>('statement');
   const [ledgerSearch, setLedgerSearch] = useState<string>('');
+  const [ledgerSourceFilter, setLedgerSourceFilter] = useState<'all' | 'sales' | 'purchases' | 'payments'>('all');
 
   // Current customer object from state
   const currentCustomer = allCustomers.find(c => c.id === customer.id) || customer;
 
-  // Calculate Net Balance
+  // Matching Vendor counterparty
+  const matchingVendor = useMemo(() => {
+    return findMatchingVendorForCustomer(currentCustomer, vendors || []);
+  }, [currentCustomer, vendors]);
+
+  // Calculate Net Balance (accounting for counterparty sales, purchases, and cash flows)
   const netBalance = useMemo(() => {
     return calculateCustomerNetBalance(
       currentCustomer.id,
       currentCustomer.openingBalance || 0,
       sales,
-      customerLedger
+      customerLedger,
+      currentCustomer.name,
+      vendors,
+      purchases,
+      vendorLedger
     );
-  }, [currentCustomer, sales, customerLedger]);
+  }, [currentCustomer, sales, customerLedger, vendors, purchases, vendorLedger]);
 
-  // Compute full ledger rows (Chronological: invoice before payment)
+  // Compute full ledger rows (Chronological: invoice before payment, with contra purchases and vendor cash)
   const ledgerRows = useMemo(() => {
-    return computeCustomerLedgerRows(currentCustomer, sales, customerLedger);
-  }, [currentCustomer, sales, customerLedger]);
+    return computeCustomerLedgerRows(currentCustomer, sales, customerLedger, vendors, purchases, vendorLedger);
+  }, [currentCustomer, sales, customerLedger, vendors, purchases, vendorLedger]);
 
-  // Display rows according to chosen sort order and search filter
+  // Display rows according to chosen sort order, source filter, and search filter
   const displayLedgerRows = useMemo(() => {
     let list = ledgerSortOrder === 'statement' ? ledgerRows : [...ledgerRows].reverse();
+    if (ledgerSourceFilter === 'sales') {
+      list = list.filter(r => r.sourceType === 'sale');
+    } else if (ledgerSourceFilter === 'purchases') {
+      list = list.filter(r => r.sourceType === 'purchase');
+    } else if (ledgerSourceFilter === 'payments') {
+      list = list.filter(r => r.sourceType === 'payment_received' || r.sourceType === 'cash_sent' || r.sourceType === 'cash_refund');
+    }
     if (!ledgerSearch.trim()) return list;
     const q = ledgerSearch.toLowerCase().trim();
     return list.filter(row => {
@@ -165,7 +192,7 @@ export const CustomerDetailsPage: React.FC<CustomerDetailsPageProps> = ({
         balanceStr.includes(q)
       );
     });
-  }, [ledgerRows, ledgerSortOrder, ledgerSearch]);
+  }, [ledgerRows, ledgerSortOrder, ledgerSourceFilter, ledgerSearch]);
 
   // Invoices for this customer
   const customerSales = useMemo(() => {
@@ -460,6 +487,38 @@ export const CustomerDetailsPage: React.FC<CustomerDetailsPageProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Two-Way Counterparty Supplier Banner */}
+      {matchingVendor && (
+        <div className="bg-gradient-to-r from-blue-900 via-indigo-900 to-slate-900 text-white p-4 sm:p-5 rounded-3xl shadow-md border border-blue-700/50 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-2xl bg-blue-500/20 text-blue-300 border border-blue-400/30 flex items-center justify-center shrink-0">
+              <Building2 className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-[10px] font-black uppercase tracking-wider text-blue-300 bg-blue-950/80 px-2.5 py-0.5 rounded-md border border-blue-400/30">
+                  Two-Way Counterparty Account
+                </span>
+                <span className="text-xs font-bold text-slate-200">
+                  Linked Supplier: <strong>{matchingVendor.businessName}</strong>
+                </span>
+              </div>
+              <p className="text-xs text-slate-300 mt-1">
+                Both sales made to this vendor and purchases made from them are unified in this ledger. Purchases automatically offset outstanding receivables.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-4 shrink-0 bg-white/5 px-4 py-2 rounded-2xl border border-white/10">
+            <div className="text-right">
+              <span className="text-[10px] uppercase tracking-wider text-slate-400 block font-bold">Unified Counterparty Balance</span>
+              <span className={`text-base font-black ${netBalance > 0 ? 'text-amber-300' : (netBalance < 0 ? 'text-emerald-300' : 'text-slate-300')}`}>
+                {netBalance > 0 ? `They Owe Us: ${formatPKR(netBalance)}` : (netBalance < 0 ? `We Owe Them: ${formatPKR(Math.abs(netBalance))}` : 'Settled (₨ 0)')}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Profile Overview & Net Balance KPI Banner */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -1024,6 +1083,56 @@ export const CustomerDetailsPage: React.FC<CustomerDetailsPageProps> = ({
                 )}
               </div>
 
+              {/* Filter by Transaction Type */}
+              <div className="flex bg-slate-200 p-1 rounded-xl text-xs font-bold">
+                <button
+                  type="button"
+                  onClick={() => setLedgerSourceFilter('all')}
+                  className={`px-2.5 py-1.5 rounded-lg transition-all cursor-pointer ${
+                    ledgerSourceFilter === 'all'
+                      ? 'bg-white text-slate-900 shadow-sm font-black'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLedgerSourceFilter('sales')}
+                  className={`px-2.5 py-1.5 rounded-lg transition-all cursor-pointer ${
+                    ledgerSourceFilter === 'sales'
+                      ? 'bg-white text-slate-900 shadow-sm font-black'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  Sales
+                </button>
+                {matchingVendor && (
+                  <button
+                    type="button"
+                    onClick={() => setLedgerSourceFilter('purchases')}
+                    className={`px-2.5 py-1.5 rounded-lg transition-all cursor-pointer ${
+                      ledgerSourceFilter === 'purchases'
+                        ? 'bg-white text-slate-900 shadow-sm font-black'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    Purchases
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setLedgerSourceFilter('payments')}
+                  className={`px-2.5 py-1.5 rounded-lg transition-all cursor-pointer ${
+                    ledgerSourceFilter === 'payments'
+                      ? 'bg-white text-slate-900 shadow-sm font-black'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  Payments
+                </button>
+              </div>
+
               {/* Statement View Toggle */}
               <div className="flex bg-slate-200 p-1 rounded-xl text-xs font-bold">
                 <button
@@ -1140,7 +1249,11 @@ export const CustomerDetailsPage: React.FC<CustomerDetailsPageProps> = ({
                               ? 'bg-blue-50 text-blue-800 border border-blue-200' 
                               : (row.sourceType === 'payment_received' 
                                   ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' 
-                                  : 'bg-slate-200 text-slate-700')
+                                  : (row.sourceType === 'purchase'
+                                      ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                      : (row.sourceType === 'cash_sent'
+                                          ? 'bg-purple-50 text-purple-800 border border-purple-200'
+                                          : 'bg-slate-200 text-slate-700')))
                           }`}>
                             {row.entryCode || row.billNumber || '—'}
                           </span>

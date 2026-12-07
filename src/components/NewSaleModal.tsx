@@ -13,7 +13,13 @@ import {
   Vendor 
 } from '../types';
 import { getDefaultRetailPrice, getProductAvailableTiers, formatPKR, DEFAULT_PRICING_SETTINGS } from '../services/pricing';
-import { getCustomerLastPrice, getNextSaleId, INITIAL_LOCATIONS } from '../services/storage';
+import { 
+  getCustomerLastPrice, 
+  getNextSaleId, 
+  INITIAL_LOCATIONS,
+  findMatchingVendorForCustomer,
+  findMatchingCustomerForVendor
+} from '../services/storage';
 import {
   roundCurrency,
   addFinancial,
@@ -556,12 +562,31 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
     return '';
   }, [customerMode, selectedCustomer, newCustomerPhone, selectedVendor]);
 
+  const linkedVendorForSelectedCustomer = useMemo(() => {
+    if (!selectedCustomer) return null;
+    return findMatchingVendorForCustomer(selectedCustomer, vendors || []);
+  }, [selectedCustomer, vendors]);
+
+  const linkedCustomerForSelectedVendor = useMemo(() => {
+    if (!selectedVendor) return null;
+    return findMatchingCustomerForVendor(selectedVendor, customers || []);
+  }, [selectedVendor, customers]);
+
   // When customer changes, optionally refresh the items with their history prices
   const handleSelectExistingCustomer = (cust: Customer) => {
     setSelectedCustomer(cust);
     setCustomerSearch(cust.name);
     setCustomerMode('select');
     setShowCustomerDropdown(false);
+
+    // Auto-detect matching supplier if customer is also a supplier
+    const matchedVendor = findMatchingVendorForCustomer(cust, vendors || []);
+    if (matchedVendor) {
+      setSelectedVendor(matchedVendor);
+      setVendorSearch(matchedVendor.businessName);
+    } else {
+      setSelectedVendor(null);
+    }
 
     // Re-check prices for existing items in cart for this customer
     setSaleItems(prev => prev.map(item => {
@@ -581,11 +606,20 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
     }));
   };
 
-    const handleSelectExistingVendor = (vend: Vendor) => {
+  const handleSelectExistingVendor = (vend: Vendor) => {
     setSelectedVendor(vend);
     setVendorSearch(vend.businessName);
     setCustomerMode('vendor');
     setShowVendorDropdown(false);
+
+    // Auto-detect matching customer account if vendor is also a customer
+    const matchedCustomer = findMatchingCustomerForVendor(vend, customers || []);
+    if (matchedCustomer) {
+      setSelectedCustomer(matchedCustomer);
+      setCustomerSearch(matchedCustomer.name);
+    } else {
+      setSelectedCustomer(null);
+    }
 
     // Re-check prices for existing items in cart for this vendor
     setSaleItems(prev => prev.map(item => {
@@ -917,10 +951,16 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
       }
     }
 
+    const effectiveVendor = selectedVendor || (selectedCustomer ? findMatchingVendorForCustomer(selectedCustomer, vendors || []) : undefined);
+    const effectiveCustomer = selectedCustomer || (selectedVendor ? findMatchingCustomerForVendor(selectedVendor, customers || []) : undefined);
+    const isCounterparty = Boolean(effectiveVendor) || customerMode === 'vendor' || Boolean(editingSale?.isVendorSale);
+
+    const targetCustomerId = effectiveCustomer?.id || selectedCustomer?.id || (customerMode === 'vendor' ? (effectiveCustomer?.id || editingSale?.customerId || selectedVendor?.id) : editingSale?.customerId);
+
     const newSale: Sale = {
       id: saleIdToUse,
       date: finalSaleDateIso,
-      customerId: customerMode === 'vendor' ? (selectedVendor?.id || '') : (selectedCustomer?.id || editingSale?.customerId),
+      customerId: targetCustomerId,
       customerName: effectiveCustomerName,
       customerPhone: effectiveCustomerPhone,
       items: finalSaleItems,
@@ -939,9 +979,9 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
       notes: saleNotes.trim(),
       createdAt: editingSale ? editingSale.createdAt : new Date().toISOString(),
       updatedAt: new Date().toISOString(),
-      vendorId: customerMode === 'vendor' ? selectedVendor?.id : (customerMode === 'new' || customerMode === 'walkin' ? undefined : editingSale?.vendorId),
-      vendorName: customerMode === 'vendor' ? selectedVendor?.businessName : (customerMode === 'new' || customerMode === 'walkin' ? undefined : editingSale?.vendorName),
-      isVendorSale: customerMode === 'vendor'
+      vendorId: effectiveVendor ? effectiveVendor.id : (customerMode === 'new' || customerMode === 'walkin' ? undefined : editingSale?.vendorId),
+      vendorName: effectiveVendor ? effectiveVendor.businessName : (customerMode === 'new' || customerMode === 'walkin' ? undefined : editingSale?.vendorName),
+      isVendorSale: isCounterparty
     };
 
     setShowNamingPopup(false);
@@ -1238,9 +1278,17 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                 )}
 
                 {selectedCustomer && (
-                  <div className="mt-2 p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl text-xs flex items-center justify-between text-emerald-900 font-bold">
-                    <span>Selected: {selectedCustomer.name} {selectedCustomer.phone ? `(${selectedCustomer.phone})` : ''}</span>
-                    <span className="text-[11px] text-emerald-700 font-normal">Past customer prices will auto-load if available</span>
+                  <div className="mt-2 p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl text-xs space-y-1.5">
+                    <div className="flex items-center justify-between text-emerald-900 font-bold">
+                      <span>Selected: {selectedCustomer.name} {selectedCustomer.phone ? `(${selectedCustomer.phone})` : ''}</span>
+                      <span className="text-[11px] text-emerald-700 font-normal">Past customer prices will auto-load if available</span>
+                    </div>
+                    {linkedVendorForSelectedCustomer && (
+                      <div className="flex items-center gap-1.5 text-[11px] text-blue-700 font-semibold bg-blue-50/90 px-2.5 py-1 rounded-lg border border-blue-200">
+                        <span>✓ Linked Supplier: <strong>{linkedVendorForSelectedCustomer.businessName}</strong></span>
+                        <span className="text-blue-500 font-normal">• Two-Way Counterparty (Sale syncs to both Customer & Supplier ledgers)</span>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1322,6 +1370,24 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                     {(vendors || []).filter(v => (v.businessName && (vendorSearch == null || v.businessName.toLowerCase().includes(vendorSearch.toLowerCase())))).length === 0 && (
                       <div className="px-3 py-4 text-center text-[11px] text-slate-500 font-medium">
                         No vendors found.
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {selectedVendor && (
+                  <div className="mt-2 p-2.5 bg-blue-50 border border-blue-200 rounded-xl text-xs space-y-1.5">
+                    <div className="flex items-center justify-between text-blue-900 font-bold">
+                      <span>Selected Supplier: {selectedVendor.businessName} {selectedVendor.phone ? `(${selectedVendor.phone})` : ''}</span>
+                    </div>
+                    {linkedCustomerForSelectedVendor ? (
+                      <div className="flex items-center gap-1.5 text-[11px] text-emerald-700 font-semibold bg-emerald-50/90 px-2.5 py-1 rounded-lg border border-emerald-200">
+                        <span>✓ Linked Customer: <strong>{linkedCustomerForSelectedVendor.name}</strong></span>
+                        <span className="text-emerald-600 font-normal">• Two-Way Counterparty (Sale syncs to both Customer & Supplier ledgers)</span>
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-blue-600">
+                        A corresponding customer account will be linked/created in the Customer tab automatically.
                       </div>
                     )}
                   </div>

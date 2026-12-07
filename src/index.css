@@ -15,12 +15,28 @@
     @page { margin: 1cm; size: A4 portrait; }
     body { margin: 0; background: white !important; }
 
-    body * {
-      visibility: hidden;
+    /* Hide elements marked print:hidden or buttons/nav/header/footer */
+    .print\:hidden, button, nav, header, footer {
+      display: none !important;
     }
-    #printable-label, #printable-label *, #printable-po, #printable-po * {
-      visibility: visible;
+
+    /* Reset modal overlays and wrappers for clean printing */
+    .fixed, .fixed.inset-0 {
+      position: static !important;
+      background: white !important;
+      padding: 0 !important;
+      margin: 0 !important;
+      overflow: visible !important;
+      max-height: none !important;
+      box-shadow: none !important;
+      border: none !important;
     }
+
+    /* Ensure content containers are fully visible and not clipped */
+    div, section, table, tr, td, th {
+      visibility: visible !important;
+    }
+
     #printable-label {
       position: absolute;
       left: 0;
@@ -31,6 +47,7 @@
       border: 2px solid black !important;
       box-shadow: none !important;
     }
+
     #printable-po {
       position: absolute;
       left: 0;
@@ -46,29 +63,31 @@
       max-height: none !important;
       word-break: break-word;
     }
-    #printable-po table {
+
+    table {
       width: 100% !important;
       min-width: 0 !important;
       table-layout: auto !important;
       border-collapse: collapse !important;
     }
-    #printable-po tr {
+
+    tr {
       page-break-inside: avoid !important;
       break-inside: avoid !important;
     }
-    #printable-po thead {
+
+    thead {
       display: table-header-group !important;
     }
-    #printable-po tbody {
+
+    tbody {
       page-break-inside: auto !important;
       break-inside: auto !important;
     }
+
     .page-break-before {
       page-break-before: always !important;
       break-before: always !important;
-    }
-    .no-print, button, nav, header, footer {
-      display: none !important;
     }
   }
 }

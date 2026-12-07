@@ -23,8 +23,8 @@ import {
   Link as LinkIcon,
   Download
 } from 'lucide-react';
-import { Vendor, Purchase, Sale, VendorLedgerEntry, Product } from '../types';
-import { calculateVendorBalance, getVendorFullLedger } from '../services/storage';
+import { Vendor, Purchase, Sale, VendorLedgerEntry, Product, Customer, CustomerLedgerEntry } from '../types';
+import { calculateVendorBalance, getVendorFullLedger, findMatchingCustomerForVendor, normalizeEntityName } from '../services/storage';
 import { downloadVendorLedgerPDF } from '../services/pdfReportGenerator';
 
 interface VendorsPageProps {
@@ -33,6 +33,8 @@ interface VendorsPageProps {
   sales: Sale[];
   ledgerEntries: VendorLedgerEntry[];
   products: Product[];
+  customers?: Customer[];
+  customerLedger?: CustomerLedgerEntry[];
   onSelectVendor: (vendor: Vendor) => void;
   onOpenAddVendorModal?: () => void;
   onOpenEditVendorModal?: (vendor: Vendor) => void;
@@ -47,6 +49,8 @@ export const VendorsPage: React.FC<VendorsPageProps> = ({
   sales = [],
   ledgerEntries = [],
   products = [],
+  customers = [],
+  customerLedger = [],
   onSelectVendor,
   onOpenAddVendorModal,
   onOpenEditVendorModal,
@@ -64,15 +68,15 @@ export const VendorsPage: React.FC<VendorsPageProps> = ({
   const [cityFilter, setCityFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<'name_asc' | 'balance_desc' | 'balance_asc' | 'recent'>('name_asc');
 
-  // Compute vendor balances map
+  // Compute vendor balances map with counterparty support
   const vendorBalances = useMemo(() => {
     const map = new Map<string, number>();
     safeVendors.forEach(v => {
-      const bal = calculateVendorBalance(v.id, safeVendors, safePurchases, safeSales, safeLedgerEntries);
+      const bal = calculateVendorBalance(v.id, safeVendors, safePurchases, safeSales, safeLedgerEntries, v.businessName, customers, customerLedger);
       map.set(v.id, bal);
     });
     return map;
-  }, [safeVendors, safePurchases, safeSales, safeLedgerEntries]);
+  }, [safeVendors, safePurchases, safeSales, safeLedgerEntries, customers, customerLedger]);
 
   // Overall Financial Metrics across all vendors
   const totalBalanceWeOwe = useMemo(() => {
@@ -398,8 +402,24 @@ export const VendorsPage: React.FC<VendorsPageProps> = ({
             {filteredVendors.map(vendor => {
               const balanceOwed = vendorBalances.get(vendor.id) || 0;
               const linkedProds = products.filter(p => (vendor.linkedProductIds || []).includes(p.id) || p.vendorId === vendor.id);
+              const linkedCust = findMatchingCustomerForVendor(vendor, customers || []);
+              const cIds = new Set<string>();
+              if (linkedCust?.id) cIds.add(linkedCust.id);
+              if (vendor.linkedCustomerId) cIds.add(vendor.linkedCustomerId);
+              const vNorm = normalizeEntityName(vendor.businessName);
+              const cNorm = linkedCust ? normalizeEntityName(linkedCust.name) : vNorm;
+
               const vendorPurCount = purchases.filter(p => p.vendorId === vendor.id).length;
-              const vendorSaleCount = sales.filter(s => s.vendorId === vendor.id || (s.isVendorSale && s.customerId === vendor.id)).length;
+              const vendorSaleCount = sales.filter(s => {
+                if (s.vendorId === vendor.id) return true;
+                if (s.isVendorSale && s.customerId === vendor.id) return true;
+                if (s.customerId && cIds.has(s.customerId)) return true;
+                const sV = normalizeEntityName(s.vendorName);
+                if (sV && (sV === vNorm || sV === cNorm)) return true;
+                const sC = normalizeEntityName(s.customerName);
+                if (sC && (sC === vNorm || sC === cNorm)) return true;
+                return false;
+              }).length;
 
               return (
                 <div
@@ -414,10 +434,15 @@ export const VendorsPage: React.FC<VendorsPageProps> = ({
                     {/* Top Row: Business Name & City */}
                     <div className="flex items-start justify-between gap-2">
                       <div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-mono text-[10px] font-bold text-neutral-500 bg-neutral-100 px-1.5 py-0.2 rounded">
                             {vendor.id}
                           </span>
+                          {linkedCust && (
+                            <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded">
+                              Buyer / Customer
+                            </span>
+                          )}
                           {vendor.city && (
                             <span className="text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.2 rounded">
                               {vendor.city}

@@ -17,8 +17,9 @@ import {
   TrendingUp,
   Tag
 } from 'lucide-react';
-import { Purchase, PurchaseItem, Vendor, Product } from '../types';
+import { Purchase, PurchaseItem, Vendor, Product, Customer } from '../types';
 import { formatPKR } from '../services/pricing';
+import { findMatchingCustomerForVendor } from '../services/storage';
 import {
   roundCurrency,
   addFinancial,
@@ -33,6 +34,7 @@ interface PurchaseFormModalProps {
   vendors: Vendor[];
   selectedVendorId?: string;
   products: Product[];
+  customers?: Customer[];
   editingPurchase?: Purchase | null;
   onSavePurchase: (purchase: Purchase, originalPurchase?: Purchase | null) => void;
 }
@@ -43,6 +45,7 @@ export const PurchaseFormModal: React.FC<PurchaseFormModalProps> = ({
   vendors,
   selectedVendorId,
   products,
+  customers = [],
   editingPurchase,
   onSavePurchase,
 }) => {
@@ -94,6 +97,11 @@ export const PurchaseFormModal: React.FC<PurchaseFormModalProps> = ({
   const selectedVendor = useMemo(() => {
     return vendors.find(v => v.id === vendorId);
   }, [vendors, vendorId]);
+
+  const linkedCustomerForSelectedVendor = useMemo(() => {
+    if (!selectedVendor) return null;
+    return findMatchingCustomerForVendor(selectedVendor, customers || []);
+  }, [selectedVendor, customers]);
 
   // Filtered products for quick item add
   const filteredProducts = useMemo(() => {
@@ -220,6 +228,7 @@ export const PurchaseFormModal: React.FC<PurchaseFormModalProps> = ({
       billNumber: billNumber.trim(),
       vendorId,
       vendorName: selectedVendor ? selectedVendor.businessName : 'Vendor',
+      customerId: linkedCustomerForSelectedVendor ? linkedCustomerForSelectedVendor.id : editingPurchase?.customerId,
       date: finalDateIso,
       items,
       subtotal,
@@ -301,6 +310,12 @@ export const PurchaseFormModal: React.FC<PurchaseFormModalProps> = ({
                   </option>
                 ))}
               </select>
+              {linkedCustomerForSelectedVendor && (
+                <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-emerald-800 font-semibold bg-emerald-50 px-2.5 py-1 rounded-lg border border-emerald-200">
+                  <span>✓ Linked Customer Account: <strong>{linkedCustomerForSelectedVendor.name}</strong></span>
+                  <span className="text-emerald-600 font-normal">• Two-Way Counterparty</span>
+                </div>
+              )}
             </div>
 
             <div>

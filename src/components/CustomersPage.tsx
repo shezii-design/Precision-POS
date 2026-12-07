@@ -6,7 +6,10 @@ import {
   Sale, 
   CustomerLedgerEntry, 
   CustomerType, 
-  CompanyMachine 
+  CompanyMachine,
+  Vendor,
+  Purchase,
+  VendorLedgerEntry
 } from '../types';
 import { formatPKR } from '../services/pricing';
 import { 
@@ -14,9 +17,10 @@ import {
   computeCustomerLedgerRows,
   saveCustomer, 
   deleteCustomer, 
-  recordCustomerPaymentAndUpdateAll,
-  updateCustomerPaymentAndUpdateAll,
-  saveCompanyMachineAndSyncInventory
+  recordCustomerPaymentAndUpdateAll, 
+  updateCustomerPaymentAndUpdateAll, 
+  saveCompanyMachineAndSyncInventory,
+  findMatchingVendorForCustomer
 } from '../services/storage';
 import { downloadCustomerLedgerPDF } from '../services/pdfReportGenerator';
 import { CustomerDetailsPage } from './CustomerDetailsPage';
@@ -58,6 +62,9 @@ interface CustomersPageProps {
   products: Product[];
   sales: Sale[];
   customerLedger: CustomerLedgerEntry[];
+  vendors?: Vendor[];
+  purchases?: Purchase[];
+  vendorLedger?: VendorLedgerEntry[];
   onOpenNewSale: (customerId?: string, presetItems?: InitialSaleItemPreset[]) => void;
   onUpdateCustomers: (customers: Customer[]) => void;
   onUpdateLedger: (ledger: CustomerLedgerEntry[]) => void;
@@ -78,6 +85,9 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
   products = [],
   sales = [],
   customerLedger = [],
+  vendors = [],
+  purchases = [],
+  vendorLedger = [],
   onOpenNewSale,
   onUpdateCustomers,
   onUpdateLedger,
@@ -117,15 +127,20 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
     return Array.from(set).sort();
   }, [safeCustomers]);
 
-  // Compute Net Balance for each customer
+  // Compute Net Balance for each customer with two-way counterparty supplier support
   const customersWithBalance = useMemo(() => {
     return safeCustomers.map(cust => {
       const balance = calculateCustomerNetBalance(
         cust.id,
         cust.openingBalance || 0,
         safeSales,
-        safeCustomerLedger
+        safeCustomerLedger,
+        cust.name,
+        vendors,
+        purchases,
+        vendorLedger
       );
+      const linkedVendor = findMatchingVendorForCustomer(cust, vendors);
       const custSales = safeSales.filter(s => s.customerId === cust.id || (s.customerName && s.customerName.toLowerCase() === (cust.name ? cust.name.toLowerCase() : '')));
       const machineCount = cust.machines?.length || 0;
       const totalDemandItems = cust.machines?.reduce((s, m) => s + (m.items?.length || 0), 0) || 0;
@@ -133,13 +148,14 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
       return {
         ...cust,
         computedBalance: balance,
+        linkedVendor,
         salesCount: custSales.length,
         totalSalesValue: custSales.reduce((s, x) => s + (x.netAmount !== undefined ? x.netAmount : (x.totalAmount || 0)), 0),
         machineCount,
         totalDemandItems,
       };
     });
-  }, [safeCustomers, safeSales, safeCustomerLedger]);
+  }, [safeCustomers, safeSales, safeCustomerLedger, vendors, purchases, vendorLedger]);
 
   // Overall KPI Metrics
   const kpis = useMemo(() => {
@@ -268,6 +284,9 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
           sales={sales}
           customerLedger={customerLedger}
           allCustomers={customers}
+          vendors={vendors}
+          purchases={purchases}
+          vendorLedger={vendorLedger}
           onOpenNewSaleForCustomer={onOpenNewSale ? (cId, items) => onOpenNewSale(cId, items) : undefined}
           onUpdateCustomers={onUpdateCustomers}
           onUpdateLedger={onUpdateLedger}
@@ -564,12 +583,17 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                         {isComp ? <Building2 className="w-5 h-5" /> : <User className="w-5 h-5" />}
                       </div>
                       <div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                           <span className={`px-1.5 py-0.2 rounded text-[9px] font-black uppercase tracking-wider ${
                             isComp ? 'bg-red-50 text-red-700' : 'bg-blue-50 text-blue-700'
                           }`}>
                             {isComp ? 'Company' : 'Customer'}
                           </span>
+                          {cust.linkedVendor && (
+                            <span className="px-1.5 py-0.2 rounded text-[9px] font-black uppercase tracking-wider bg-blue-100 text-blue-800 border border-blue-200">
+                              Supplier
+                            </span>
+                          )}
                           {cust.city && (
                             <span className="text-[10px] text-slate-400 font-semibold">
                               • {cust.city}

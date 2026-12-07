@@ -359,6 +359,7 @@ export interface Customer {
   notes?: string;
   totalPurchases?: number;
   machines?: CompanyMachine[]; // List of company's machines & demand items
+  linkedVendorId?: string; // Links to Vendor.id if this customer is also a supplier
   createdAt: string;
   updatedAt?: string;
 }
@@ -387,17 +388,17 @@ export interface CustomerLedgerEntry {
 
 export interface ComputedCustomerLedgerRow {
   id: string;
-  sourceType: 'opening_balance' | 'sale' | 'payment_received' | 'cash_refund' | 'adjustment';
+  sourceType: 'opening_balance' | 'sale' | 'payment_received' | 'cash_refund' | 'adjustment' | 'purchase' | 'cash_sent';
   date: string;
   entryCode: string;
   billNumber?: string;
   referenceId?: string;
   description: string;
-  debit: number; // Increases receivable (Sale, Opening Balance)
-  credit: number; // Decreases receivable (Payment received)
+  debit: number; // Increases receivable (Sale, Opening Balance, Cash sent to vendor)
+  credit: number; // Decreases receivable (Payment received, Purchase from vendor)
   runningBalance: number; // Net balance customer owes us
   paymentMethod?: string;
-  rawObject?: CustomerLedgerEntry | Sale | any;
+  rawObject?: CustomerLedgerEntry | Sale | Purchase | VendorLedgerEntry | any;
 }
 
 export interface CustomerFilterOptions {
@@ -542,6 +543,7 @@ export interface Vendor {
   currentBalance?: number; // Active running balance owed to vendor (in PKR)
   totalPurchases?: number; // All-time total gross purchases from vendor (in PKR)
   linkedProductIds: string[]; // IDs of products sourced / linked to this vendor
+  linkedCustomerId?: string; // Links to Customer.id if this supplier is also a customer
   notes?: string;
   createdAt: string;
   updatedAt?: string;
@@ -601,6 +603,7 @@ export interface Purchase {
   billNumber: string; // Vendor's invoice/bill number e.g. "SF-9921"
   vendorId: string;
   vendorName: string;
+  customerId?: string; // Links to Customer.id if vendor is also registered as customer
   date: string; // ISO date string
   items: PurchaseItem[];
   subtotal: number;

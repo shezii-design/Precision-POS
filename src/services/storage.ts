@@ -595,6 +595,33 @@ export function getNextInternalId(existingProducts: Product[]): string {
   return `KFH-${nextNum}`;
 }
 
+export function normalizeEntityName(name?: string): string {
+  if (!name) return '';
+  return name.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+export function findMatchingCustomerForVendor(vendor: Vendor | null | undefined, customers: Customer[]): Customer | undefined {
+  if (!vendor) return undefined;
+  if (vendor.linkedCustomerId) {
+    const found = customers.find(c => c.id === vendor.linkedCustomerId);
+    if (found) return found;
+  }
+  const vNorm = normalizeEntityName(vendor.businessName);
+  if (!vNorm) return undefined;
+  return customers.find(c => normalizeEntityName(c.name) === vNorm || (c.linkedVendorId && c.linkedVendorId === vendor.id));
+}
+
+export function findMatchingVendorForCustomer(customer: Customer | null | undefined, vendors: Vendor[]): Vendor | undefined {
+  if (!customer) return undefined;
+  if (customer.linkedVendorId) {
+    const found = vendors.find(v => v.id === customer.linkedVendorId);
+    if (found) return found;
+  }
+  const cNorm = normalizeEntityName(customer.name);
+  if (!cNorm) return undefined;
+  return vendors.find(v => normalizeEntityName(v.businessName) === cNorm || (v.linkedCustomerId && v.linkedCustomerId === customer.id));
+}
+
 export const INITIAL_CUSTOMERS: Customer[] = [];
 
 export const INITIAL_CUSTOMER_LEDGER: CustomerLedgerEntry[] = [];
@@ -915,31 +942,82 @@ export function recordSaleAndUpdateInventory(
     totalProfit: roundCurrency(subtractFinancial(sale.totalAmount || 0, saleTotalCogs)),
   };
 
-  // 3. Add or update customer in customer list
+  // 3. Counterparty synchronization: detect if sale is to a vendor or matches an existing vendor
+  const allStoredVendors = getStoredVendors();
+  let updatedVendors = [...allStoredVendors];
+
+  let matchingVendor: Vendor | undefined = undefined;
+  if (sale.vendorId) {
+    matchingVendor = updatedVendors.find(v => v.id === sale.vendorId);
+  }
+  if (!matchingVendor && sale.isVendorSale && sale.customerId) {
+    matchingVendor = updatedVendors.find(v => v.id === sale.customerId);
+  }
+  if (!matchingVendor && sale.customerName) {
+    const sNameNorm = normalizeEntityName(sale.customerName);
+    matchingVendor = updatedVendors.find(v => normalizeEntityName(v.businessName) === sNameNorm);
+  }
+
+  // Add or update customer in customer list
   const updatedCustomers = [...currentCustomers];
+  let targetCustomerId = sale.customerId;
+
   if (sale.customerName && sale.customerName.trim().toLowerCase() !== 'walk-in customer') {
+    const sNameNorm = normalizeEntityName(sale.customerName);
     const existingIndex = updatedCustomers.findIndex(
-      c => (sale.customerId && c.id === sale.customerId) || c.name.trim().toLowerCase() === sale.customerName.trim().toLowerCase()
+      c => (targetCustomerId && c.id === targetCustomerId) ||
+           (matchingVendor && (c.linkedVendorId === matchingVendor.id || c.id === matchingVendor.linkedCustomerId)) ||
+           normalizeEntityName(c.name) === sNameNorm
     );
 
     if (existingIndex >= 0) {
       const current = updatedCustomers[existingIndex];
+      targetCustomerId = current.id;
       updatedCustomers[existingIndex] = {
         ...current,
         phone: sale.customerPhone || current.phone,
+        linkedVendorId: matchingVendor ? matchingVendor.id : current.linkedVendorId,
         totalPurchases: (current.totalPurchases || 0) + sale.totalAmount,
         updatedAt: new Date().toISOString(),
       };
     } else {
+      const newCustId = (targetCustomerId && !targetCustomerId.startsWith('vend-')) ? targetCustomerId : `cust-${Date.now()}`;
+      targetCustomerId = newCustId;
       updatedCustomers.push({
-        id: sale.customerId || `cust-${Date.now()}`,
+        id: newCustId,
         type: 'customer',
         name: sale.customerName.trim(),
         phone: sale.customerPhone?.trim(),
+        linkedVendorId: matchingVendor ? matchingVendor.id : undefined,
         totalPurchases: sale.totalAmount,
         createdAt: new Date().toISOString(),
       });
     }
+  }
+
+  // If vendor was matched, link vendor's linkedCustomerId and save
+  if (matchingVendor && targetCustomerId) {
+    updatedVendors = updatedVendors.map(v => {
+      if (v.id === matchingVendor!.id) {
+        return {
+          ...v,
+          linkedCustomerId: targetCustomerId,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      return v;
+    });
+    saveStoredVendors(updatedVendors);
+  }
+
+  // Ensure finalizedSale has both counterparty fields set
+  if (matchingVendor) {
+    finalizedSale.isVendorSale = true;
+    finalizedSale.vendorId = matchingVendor.id;
+    finalizedSale.vendorName = matchingVendor.businessName;
+  }
+  if (targetCustomerId) {
+    finalizedSale.customerId = targetCustomerId;
   }
 
   // 4. Prepend the new sale to sales list (newest first)
@@ -1070,10 +1148,18 @@ export function calculateCustomerNetBalance(
   openingBalance: number = 0,
   sales: Sale[] = [],
   ledgerEntries: CustomerLedgerEntry[] = [],
-  customerName?: string
+  customerName?: string,
+  vendors: Vendor[] = [],
+  purchases: Purchase[] = [],
+  vendorLedger: VendorLedgerEntry[] = []
 ): number {
   if (!customerId && !customerName) return 0;
   const cNameLower = customerName?.trim().toLowerCase();
+
+  let matchingVendor: Vendor | undefined = undefined;
+  if (customerId || customerName) {
+    matchingVendor = findMatchingVendorForCustomer({ id: customerId, name: customerName || '' } as any, vendors);
+  }
 
   // 1. Filter sales for this customer by ID or exact Name match
   const customerSales = sales.filter(s => 
@@ -1121,13 +1207,30 @@ export function calculateCustomerNetBalance(
     }
   }
 
+  let vendorPurchasesTotal = 0;
+  let vendorCashPaidTotal = 0;
+  if (matchingVendor) {
+    const vPurchases = purchases.filter(p => p.vendorId === matchingVendor!.id || (p.vendorName && normalizeEntityName(p.vendorName) === normalizeEntityName(matchingVendor!.businessName)));
+    for (const p of vPurchases) {
+      vendorPurchasesTotal = addFinancial(vendorPurchasesTotal, p.totalAmount || 0);
+    }
+    const vEntries = vendorLedger.filter(e => e.vendorId === matchingVendor!.id);
+    for (const ve of vEntries) {
+      if (ve.type === 'cash_sent' || ve.type === 'cash_received') {
+        vendorCashPaidTotal = addFinancial(vendorCashPaidTotal, ve.amount ?? ve.debit ?? 0);
+      }
+    }
+  }
+
   const effectiveOpeningBalance = openBalFromLedger !== null ? openBalFromLedger : safeFinancialNumber(openingBalance, 0);
   const netBalance = addFinancial(
     effectiveOpeningBalance,
     totalInvoicedSales,
     -totalSalesCashReceived,
     ledgerDebits,
-    -ledgerCredits
+    -ledgerCredits,
+    -vendorPurchasesTotal,
+    vendorCashPaidTotal
   );
   return roundCurrency(netBalance);
 }
@@ -1139,7 +1242,10 @@ export function calculateCustomerNetBalance(
 export function computeCustomerLedgerRows(
   customer: Customer,
   sales: Sale[] = [],
-  ledgerEntries: CustomerLedgerEntry[] = []
+  ledgerEntries: CustomerLedgerEntry[] = [],
+  vendors: Vendor[] = [],
+  purchases: Purchase[] = [],
+  vendorLedger: VendorLedgerEntry[] = []
 ): ComputedCustomerLedgerRow[] {
   const rows: ComputedCustomerLedgerRow[] = [];
   const customerId = customer.id;
@@ -1923,7 +2029,9 @@ export function calculateVendorBalance(
   purchases: Purchase[],
   sales: Sale[],
   ledgerEntries: VendorLedgerEntry[],
-  vendorName?: string
+  vendorName?: string,
+  customers?: Customer[],
+  customerLedger?: CustomerLedgerEntry[]
 ): number {
   const vendor = vendors.find(v => 
     v.id === vendorId || 
@@ -1934,10 +2042,28 @@ export function calculateVendorBalance(
 
   if (!vId && !vNameLower) return 0;
 
+  const allCusts = (customers && customers.length > 0) ? customers : getStoredCustomers();
+  const allCustLedger = (customerLedger && customerLedger.length > 0) ? customerLedger : getStoredCustomerLedger();
+  const matchingCustomer = findMatchingCustomerForVendor(vendor || ({ id: vId, businessName: vendorName || '' } as any), allCusts);
+
+  const matchedVendorIds = new Set<string>();
+  if (vId) matchedVendorIds.add(vId);
+  if (vendor?.linkedCustomerId) matchedVendorIds.add(vendor.linkedCustomerId);
+  if (matchingCustomer?.id) matchedVendorIds.add(matchingCustomer.id);
+  if (matchingCustomer?.linkedVendorId) matchedVendorIds.add(matchingCustomer.linkedVendorId);
+
+  const matchedCustomerIds = new Set<string>();
+  if (matchingCustomer?.id) matchedCustomerIds.add(matchingCustomer.id);
+  if (vendor?.linkedCustomerId) matchedCustomerIds.add(vendor.linkedCustomerId);
+  if (vId && vId.startsWith('cust-')) matchedCustomerIds.add(vId);
+
+  const vNameNorm = normalizeEntityName(vendor?.businessName || vendorName);
+  const cNameNorm = matchingCustomer ? normalizeEntityName(matchingCustomer.name) : vNameNorm;
+
   // Check if an explicit opening balance entry exists in ledgerEntries (deduplicated)
   const vendorEntries = deduplicateVendorLedger(ledgerEntries).filter(e => 
-    (vId && e.vendorId === vId) || 
-    (vNameLower && e.vendorName && e.vendorName.trim().toLowerCase() === vNameLower)
+    (e.vendorId && matchedVendorIds.has(e.vendorId)) || 
+    (vNameNorm && e.vendorName && (normalizeEntityName(e.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(e.vendorName) === cNameNorm)))
   );
 
   let openBalFromLedger: number | null = null;
@@ -1976,10 +2102,13 @@ export function calculateVendorBalance(
   let balance = effectiveOpeningBalance;
 
   // 1. Add purchases from vendor (Credit - increases what we owe)
-  const vendorPurchases = purchases.filter(p => 
-    (vId && p.vendorId === vId) || 
-    (vNameLower && p.vendorName && p.vendorName.trim().toLowerCase() === vNameLower)
-  );
+  const vendorPurchases = purchases.filter(p => {
+    if (p.vendorId && matchedVendorIds.has(p.vendorId)) return true;
+    if (p.customerId && matchedCustomerIds.has(p.customerId)) return true;
+    const pVendNorm = normalizeEntityName(p.vendorName);
+    if (pVendNorm && (pVendNorm === vNameNorm || pVendNorm === cNameNorm)) return true;
+    return false;
+  });
   let totalPurchasesCashPaid = 0;
   for (const pur of vendorPurchases) {
     balance = addFinancial(balance, pur.totalAmount || 0);
@@ -1995,22 +2124,50 @@ export function calculateVendorBalance(
 
   // 3. Subtract sales made to this vendor from us (sales offset what we owe)
   // and add back any payments received on those sales (payments received restore what we owe or settle the offset)
-  const vendorSales = sales.filter(s => 
-    (vId && (s.vendorId === vId || (s.isVendorSale && s.customerId === vId))) || 
-    (vNameLower && s.vendorName && s.vendorName.trim().toLowerCase() === vNameLower)
-  );
+  // Supports both isVendorSale and regular sales to the matched customer account
+  const vendorSales = sales.filter(s => {
+    if (s.vendorId && matchedVendorIds.has(s.vendorId)) return true;
+    if (s.isVendorSale && s.customerId && (matchedVendorIds.has(s.customerId) || matchedCustomerIds.has(s.customerId))) return true;
+    if (s.customerId && matchedCustomerIds.has(s.customerId)) return true;
+    const sVendNorm = normalizeEntityName(s.vendorName);
+    if (sVendNorm && (sVendNorm === vNameNorm || sVendNorm === cNameNorm)) return true;
+    const sCustNorm = normalizeEntityName(s.customerName);
+    if (sCustNorm && (sCustNorm === vNameNorm || sCustNorm === cNameNorm)) return true;
+    return false;
+  });
+
+  // Direct customer ledger entries for this counterparty (payments received from them)
+  const custEntries = deduplicateCustomerLedger(allCustLedger).filter(e => {
+    if (e.customerId && matchedCustomerIds.has(e.customerId)) return true;
+    const eCustNorm = normalizeEntityName(e.customerName);
+    if (eCustNorm && (eCustNorm === vNameNorm || eCustNorm === cNameNorm)) return true;
+    return false;
+  });
+
   const allCustReturns = getStoredCustomerReturns();
   for (const sale of vendorSales) {
     balance = subtractFinancial(balance, sale.totalAmount || 0);
 
     // Direct cash received entries recorded in vendor ledger for this sale are already counted in ledgerCredits
-    const directCashReceived = vendorEntries
+    const directCashReceivedVend = vendorEntries
       .filter(e => (e.referenceId === sale.id || e.billNumber === sale.id) && (e.type === 'cash_received' || (e.type as string) === 'credit'))
       .reduce((acc, e) => addFinancial(acc, e.amount ?? e.credit ?? 0), 0);
+
+    // Direct payments in customer ledger for this sale
+    const directCashReceivedCust = custEntries
+      .filter(e => (e.referenceId === sale.id || e.billNumber === sale.id) && e.type === 'payment_received')
+      .reduce((acc, e) => addFinancial(acc, e.amount ?? e.credit ?? 0), 0);
+
+    const directCashReceived = addFinancial(directCashReceivedVend, directCashReceivedCust);
+
     // Any checkout cash received or invoice payment not yet in vendorEntries as cash_received
     const amountReceivedAtCheckout = Math.max(0, subtractFinancial(sale.amountReceived || 0, directCashReceived));
     if (amountReceivedAtCheckout > 0) {
       balance = addFinancial(balance, amountReceivedAtCheckout);
+    }
+    // Also add the customer payment received recorded in customer ledger
+    if (directCashReceivedCust > 0) {
+      balance = addFinancial(balance, directCashReceivedCust);
     }
 
     // Add back returns on this sale if not already in vendorEntries
@@ -2020,6 +2177,18 @@ export function calculateVendorBalance(
       if (!hasVLE && ret.totalRefundAmount > 0) {
         balance = addFinancial(balance, ret.totalRefundAmount);
       }
+    }
+  }
+
+  // 4. Any standalone customer payments received (not tied to a specific sale already processed above)
+  const standaloneCustPayments = custEntries.filter(e => 
+    e.type === 'payment_received' && 
+    (!e.referenceId || !vendorSales.some(s => s.id === e.referenceId))
+  );
+  for (const pay of standaloneCustPayments) {
+    const inVend = vendorEntries.some(ve => ve.id === pay.id || (pay.billNumber && ve.billNumber === pay.billNumber));
+    if (!inVend) {
+      balance = addFinancial(balance, pay.amount ?? pay.credit ?? 0);
     }
   }
 
@@ -2041,23 +2210,42 @@ export interface ComputedLedgerRow {
   credit: number; // Increases balance we owe (Purchases, Cash Received)
   runningBalance: number; // Balance we owe after this transaction
   paymentMethod?: string;
-  rawObject?: VendorLedgerEntry | Purchase | Sale;
+  rawObject?: VendorLedgerEntry | Purchase | Sale | CustomerLedgerEntry;
 }
 
 /**
  * Generates the complete, sorted statement ledger for a vendor with running balances.
- * Uses calendar-date sorting and strict accounting priority (Purchase bill before Cash Payment on the same date).
+ * Seamlessly integrates counterparty sales and customer payments with calendar-date sorting.
  */
 export function getVendorFullLedger(
   vendorId: string,
   vendors: Vendor[],
   purchases: Purchase[],
   sales: Sale[],
-  ledgerEntries: VendorLedgerEntry[]
+  ledgerEntries: VendorLedgerEntry[],
+  customers?: Customer[],
+  customerLedger?: CustomerLedgerEntry[]
 ): ComputedLedgerRow[] {
   const vendor = vendors.find(v => v.id === vendorId || (v.businessName && v.businessName.toLowerCase() === vendorId.toLowerCase()));
   if (!vendor) return [];
   const vNameLower = vendor.businessName?.trim().toLowerCase();
+
+  const allCusts = (customers && customers.length > 0) ? customers : getStoredCustomers();
+  const allCustLedger = (customerLedger && customerLedger.length > 0) ? customerLedger : getStoredCustomerLedger();
+  const matchingCustomer = findMatchingCustomerForVendor(vendor, allCusts);
+
+  const matchedVendorIds = new Set<string>();
+  if (vendor.id) matchedVendorIds.add(vendor.id);
+  if (vendor.linkedCustomerId) matchedVendorIds.add(vendor.linkedCustomerId);
+  if (matchingCustomer?.id) matchedVendorIds.add(matchingCustomer.id);
+  if (matchingCustomer?.linkedVendorId) matchedVendorIds.add(matchingCustomer.linkedVendorId);
+
+  const matchedCustomerIds = new Set<string>();
+  if (matchingCustomer?.id) matchedCustomerIds.add(matchingCustomer.id);
+  if (vendor.linkedCustomerId) matchedCustomerIds.add(vendor.linkedCustomerId);
+
+  const vNameNorm = normalizeEntityName(vendor.businessName);
+  const cNameNorm = matchingCustomer ? normalizeEntityName(matchingCustomer.name) : vNameNorm;
 
   const rawRows: {
     id: string;
@@ -2074,8 +2262,8 @@ export function getVendorFullLedger(
   }[] = [];
 
   const vEntries = deduplicateVendorLedger(ledgerEntries).filter(e => 
-    e.vendorId === vendor.id || 
-    (vNameLower && e.vendorName && e.vendorName.trim().toLowerCase() === vNameLower)
+    (e.vendorId && matchedVendorIds.has(e.vendorId)) || 
+    (vNameNorm && e.vendorName && (normalizeEntityName(e.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(e.vendorName) === cNameNorm)))
   );
 
   // 1. Opening Balance row
@@ -2109,8 +2297,9 @@ export function getVendorFullLedger(
 
   // 2. Purchases from Vendor (Increase what we owe -> Credit)
   const vPurchases = purchases.filter(p => 
-    p.vendorId === vendor.id || 
-    (vNameLower && p.vendorName && p.vendorName.trim().toLowerCase() === vNameLower)
+    (p.vendorId && matchedVendorIds.has(p.vendorId)) || 
+    (p.customerId && matchedCustomerIds.has(p.customerId)) ||
+    (vNameNorm && p.vendorName && (normalizeEntityName(p.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(p.vendorName) === cNameNorm)))
   );
   for (const pur of vPurchases) {
     const itemsSummary = pur.items?.map(it => `${it.productName} (${it.quantity})`).join(', ') || '';
@@ -2157,7 +2346,6 @@ export function getVendorFullLedger(
   for (const entry of vEntriesWithoutOpen) {
     const eType = (entry.type as string) === 'credit' ? 'purchase' : ((entry.type as string) === 'debit' ? 'cash_sent' : entry.type);
     if (eType === 'purchase') {
-      // Check if this purchase was already added from the purchases array in step 2
       const alreadyInRawRows = rawRows.some(r => 
         r.id === entry.id || 
         r.referenceId === entry.referenceId || 
@@ -2213,12 +2401,27 @@ export function getVendorFullLedger(
     });
   }
 
-  // 4. Sales to this Vendor from Us (Reduces what we owe -> Debit)
-  const vSales = sales.filter(s => 
-    s.vendorId === vendor.id || 
-    (s.isVendorSale && s.customerId === vendor.id) || 
-    (vNameLower && s.vendorName && s.vendorName.trim().toLowerCase() === vNameLower)
-  );
+  // 4. Sales to this Counterparty / Vendor (Reduces what we owe -> Debit)
+  // Both sales made via "Sale to Vendor" and sales to matched customer account
+  const vSales = sales.filter(s => {
+    if (s.vendorId && matchedVendorIds.has(s.vendorId)) return true;
+    if (s.isVendorSale && s.customerId && (matchedVendorIds.has(s.customerId) || matchedCustomerIds.has(s.customerId))) return true;
+    if (s.customerId && matchedCustomerIds.has(s.customerId)) return true;
+    const sVendNorm = normalizeEntityName(s.vendorName);
+    if (sVendNorm && (sVendNorm === vNameNorm || sVendNorm === cNameNorm)) return true;
+    const sCustNorm = normalizeEntityName(s.customerName);
+    if (sCustNorm && (sCustNorm === vNameNorm || sCustNorm === cNameNorm)) return true;
+    return false;
+  });
+
+  // Customer Ledger payments from this counterparty
+  const custEntries = deduplicateCustomerLedger(allCustLedger).filter(e => {
+    if (e.customerId && matchedCustomerIds.has(e.customerId)) return true;
+    const eCustNorm = normalizeEntityName(e.customerName);
+    if (eCustNorm && (eCustNorm === vNameNorm || eCustNorm === cNameNorm)) return true;
+    return false;
+  });
+
   for (const sale of vSales) {
     const itemsSummary = sale.items?.map(it => `${it.productName} (${it.quantity})`).join(', ') || '';
     rawRows.push({
@@ -2228,17 +2431,23 @@ export function getVendorFullLedger(
       entryCode: sale.id,
       billNumber: sale.id,
       referenceId: sale.id,
-      description: `Sale / Invoice ${sale.id} to vendor • ${sale.items?.length || 0} items (${itemsSummary})${sale.notes ? ` • ${sale.notes}` : ''}`,
+      description: `Sale / Invoice ${sale.id} to counterparty • ${sale.items?.length || 0} items (${itemsSummary})${sale.notes ? ` • ${sale.notes}` : ''}`,
       debit: Number(sale.totalAmount) || 0,
       credit: 0,
       rawObject: sale,
     });
 
-    // Check if initial checkout payment or invoice payment was received and not already recorded as a standalone cash_received entry
-    const directCashReceived = vEntries
+    // Check if initial checkout payment or invoice payment was received
+    const directCashReceivedVend = vEntries
       .filter(e => (e.referenceId === sale.id || e.billNumber === sale.id) && (e.type === 'cash_received' || (e.type as string) === 'credit'))
       .reduce((acc, e) => acc + (Number(e.amount ?? e.credit) || 0), 0);
+    const directCashReceivedCust = custEntries
+      .filter(e => (e.referenceId === sale.id || e.billNumber === sale.id) && e.type === 'payment_received')
+      .reduce((acc, e) => acc + (Number(e.amount ?? e.credit) || 0), 0);
+
+    const directCashReceived = directCashReceivedVend + directCashReceivedCust;
     const amountReceivedAtCheckout = Math.max(0, (Number(sale.amountReceived) || 0) - directCashReceived);
+
     if (amountReceivedAtCheckout > 0) {
       const saleDate = sale.date || sale.createdAt || new Date().toISOString();
       const baseMs = parseDateTimestamp(saleDate);
@@ -2271,6 +2480,50 @@ export function getVendorFullLedger(
         rawObject: sale,
       });
     }
+
+    // Add direct customer payments linked to this sale
+    for (const custPay of custEntries.filter(e => (e.referenceId === sale.id || e.billNumber === sale.id) && e.type === 'payment_received')) {
+      const alreadyInRawRows = rawRows.some(r => r.id === custPay.id || r.referenceId === custPay.id);
+      if (!alreadyInRawRows) {
+        rawRows.push({
+          id: custPay.id,
+          sourceType: 'cash_received',
+          date: custPay.date || custPay.createdAt || new Date().toISOString(),
+          entryCode: custPay.entryCode || 'Cash Recv',
+          billNumber: custPay.billNumber || sale.id,
+          referenceId: custPay.referenceId || sale.id,
+          description: custPay.description || `Payment received for Invoice #${sale.id}`,
+          debit: 0,
+          credit: Number(custPay.credit ?? custPay.amount ?? 0),
+          paymentMethod: custPay.paymentMethod || 'Cash',
+          rawObject: custPay,
+        });
+      }
+    }
+  }
+
+  // 5. Standalone customer payments received not tied to sales
+  const standaloneCustPayments = custEntries.filter(e => 
+    e.type === 'payment_received' && 
+    (!e.referenceId || !vSales.some(s => s.id === e.referenceId))
+  );
+  for (const pay of standaloneCustPayments) {
+    const alreadyInRawRows = rawRows.some(r => r.id === pay.id || r.referenceId === pay.id);
+    if (!alreadyInRawRows) {
+      rawRows.push({
+        id: pay.id,
+        sourceType: 'cash_received',
+        date: pay.date || pay.createdAt || new Date().toISOString(),
+        entryCode: pay.entryCode || 'Cash Recv',
+        billNumber: pay.billNumber,
+        referenceId: pay.referenceId || pay.id,
+        description: pay.description || 'Payment received from counterparty',
+        debit: 0,
+        credit: Number(pay.credit ?? pay.amount ?? 0),
+        paymentMethod: pay.paymentMethod || 'Cash',
+        rawObject: pay,
+      });
+    }
   }
 
   // Also include customer returns on vendor sales if not already in vEntries
@@ -2298,14 +2551,12 @@ export function getVendorFullLedger(
 
   // Sort strictly chronologically (oldest to newest) by timestamp (date / createdAt)
   rawRows.sort((a, b) => {
-    // 1. Strict chronological ordering by timestamp (earlier times before later times, e.g. 2pm before 3pm)
     const timeA = new Date(a.date).getTime();
     const timeB = new Date(b.date).getTime();
     if (timeA !== timeB && !isNaN(timeA) && !isNaN(timeB)) {
       return timeA - timeB;
     }
 
-    // 2. Fallback priority if identical millisecond:
     const priority: Record<string, number> = {
       opening_balance: 1,
       purchase: 2,
@@ -2597,8 +2848,11 @@ export function deleteSaleAndUpdateAll(
     return cust;
   });
 
-  // 4. Remove any ledger entries linked to this sale
+  // 4. Remove any ledger entries linked to this sale (both vendor and customer ledgers)
   const updatedLedger = currentLedger.filter(e => e.referenceId !== saleId && e.billNumber !== saleId);
+  const currentCustLedger = getStoredCustomerLedger();
+  const updatedCustLedger = currentCustLedger.filter(e => e.referenceId !== saleId && e.billNumber !== saleId);
+  saveStoredCustomerLedger(updatedCustLedger);
 
   // Persist all
   saveStoredProducts(updatedProducts);
@@ -3054,8 +3308,27 @@ export function recordPurchaseAndUpdateInventory(
     };
   });
 
-  // 2. Add purchase to list
-  const updatedPurchases = [purchase, ...currentPurchases];
+  // 2. Counterparty link: check if vendor matches an existing customer
+  const currentCustomers = getStoredCustomers();
+  const targetVendor = currentVendors.find(v => v.id === purchase.vendorId);
+  const matchingCustomer = targetVendor ? findMatchingCustomerForVendor(targetVendor, currentCustomers) : undefined;
+
+  const finalizedPurchase: Purchase = {
+    ...purchase,
+    customerId: matchingCustomer ? matchingCustomer.id : purchase.customerId,
+  };
+
+  if (matchingCustomer && targetVendor) {
+    if (matchingCustomer.linkedVendorId !== targetVendor.id) {
+      const updatedCusts = currentCustomers.map(c => 
+        c.id === matchingCustomer.id ? { ...c, linkedVendorId: targetVendor.id, updatedAt: new Date().toISOString() } : c
+      );
+      saveStoredCustomers(updatedCusts);
+    }
+  }
+
+  // Add purchase to list
+  const updatedPurchases = [finalizedPurchase, ...currentPurchases];
 
   // 3. If amount paid on spot > 0, record Cash Sent entry with deterministic ID
   let updatedLedger = deduplicateVendorLedger(currentLedger);
@@ -3087,12 +3360,13 @@ export function recordPurchaseAndUpdateInventory(
   const updatedVendors = currentVendors.map(v => {
     if (v.id === purchase.vendorId) {
       const merged = Array.from(new Set([...(v.linkedProductIds || []), ...purchasedProdIds]));
-      const newBal = calculateVendorBalance(v.id, currentVendors, updatedPurchases, [], updatedLedger);
+      const newBal = calculateVendorBalance(v.id, currentVendors, updatedPurchases, [], updatedLedger, v.businessName, currentCustomers);
       const newTotalPurchases = updatedPurchases
         .filter(p => p.vendorId === v.id)
         .reduce((sum, p) => sum + (Number(p.totalAmount) || 0), 0);
       return {
         ...v,
+        linkedCustomerId: matchingCustomer ? matchingCustomer.id : v.linkedCustomerId,
         currentBalance: newBal,
         totalPurchases: newTotalPurchases,
         linkedProductIds: merged,
