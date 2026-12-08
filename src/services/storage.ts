@@ -5532,6 +5532,8 @@ export function fixLegacyCreditSaleReturns(
   updatedCustomerLedger: CustomerLedgerEntry[];
   updatedVendorLedger: VendorLedgerEntry[];
   updatedSales: Sale[];
+  deletedCustomerLedgerIds: string[];
+  deletedVendorLedgerIds: string[];
 } {
   const now = new Date().toISOString();
   const affectedIds = new Set<string>();
@@ -5541,11 +5543,14 @@ export function fixLegacyCreditSaleReturns(
       cr.refundMethod === 'cash_refund' ||
       cr.refundMethod === 'bank_refund' ||
       (cr as any).refundMethod === 'cash';
-    const hasCashRefundLedgerEntry = currentCustomerLedger.some(
-      e => e.referenceId === cr.id && e.type === 'cash_refund'
+    const hasCustCashRefund = currentCustomerLedger.some(
+      e => e.id === `CLE-CR-PAY-${cr.id}` || (e.referenceId === cr.id && (e.type === 'cash_refund' || e.id?.includes('PAY')))
+    );
+    const hasVendCashRefund = currentVendorLedger.some(
+      e => e.id === `VLE-CR-PAY-${cr.id}` || (e.referenceId === cr.id && (e.type === 'cash_sent' || e.id?.includes('PAY')))
     );
     if (
-      (isCashMethod || hasCashRefundLedgerEntry) &&
+      (isCashMethod || hasCustCashRefund || hasVendCashRefund) &&
       isUnpaidCreditSaleForReturn(cr, currentSales, currentCustomerLedger, currentVendorLedger)
     ) {
       affectedIds.add(cr.id);
@@ -5567,12 +5572,18 @@ export function fixLegacyCreditSaleReturns(
       updatedCustomerLedger: currentCustomerLedger,
       updatedVendorLedger: currentVendorLedger,
       updatedSales: currentSales,
+      deletedCustomerLedgerIds: [],
+      deletedVendorLedgerIds: [],
     };
   }
 
+  const deletedCustomerLedgerIds: string[] = [];
   let updatedCustomerLedger = currentCustomerLedger.filter(e => {
-    if (e.id && e.id.startsWith('CLE-CR-PAY-') && affectedIds.has(e.id.slice('CLE-CR-PAY-'.length))) return false;
-    if (e.referenceId && affectedIds.has(e.referenceId) && (e.type === 'cash_refund' || e.id?.includes('PAY'))) {
+    const shouldRemove =
+      (e.id && e.id.startsWith('CLE-CR-PAY-') && affectedIds.has(e.id.slice('CLE-CR-PAY-'.length))) ||
+      (e.referenceId && affectedIds.has(e.referenceId) && (e.type === 'cash_refund' || e.id?.includes('PAY')));
+    if (shouldRemove) {
+      if (e.id) deletedCustomerLedgerIds.push(e.id);
       return false;
     }
     return true;
@@ -5606,9 +5617,13 @@ export function fixLegacyCreditSaleReturns(
     }
   }
 
+  const deletedVendorLedgerIds: string[] = [];
   const updatedVendorLedger = currentVendorLedger.filter(e => {
-    if (e.id && e.id.startsWith('VLE-CR-PAY-') && affectedIds.has(e.id.slice('VLE-CR-PAY-'.length))) return false;
-    if (e.referenceId && affectedIds.has(e.referenceId) && (e.type === 'cash_sent' || e.id?.includes('PAY'))) {
+    const shouldRemove =
+      (e.id && e.id.startsWith('VLE-CR-PAY-') && affectedIds.has(e.id.slice('VLE-CR-PAY-'.length))) ||
+      (e.referenceId && affectedIds.has(e.referenceId) && (e.type === 'cash_sent' || e.id?.includes('PAY')));
+    if (shouldRemove) {
+      if (e.id) deletedVendorLedgerIds.push(e.id);
       return false;
     }
     return true;
@@ -5620,6 +5635,7 @@ export function fixLegacyCreditSaleReturns(
   saveStoredCustomerLedger(updatedCustomerLedger);
   saveStoredVendorLedger(updatedVendorLedger);
   saveStoredSales(updatedSales);
+  flushPendingStorageWrites();
 
   return {
     fixedCount: affectedIds.size,
@@ -5627,6 +5643,8 @@ export function fixLegacyCreditSaleReturns(
     updatedCustomerLedger,
     updatedVendorLedger,
     updatedSales,
+    deletedCustomerLedgerIds,
+    deletedVendorLedgerIds,
   };
 }
 

@@ -151,6 +151,7 @@ import {
   syncVendorsAndPurchasesToSupabase,
   syncVendorLedgerToSupabase,
   syncCustomersToSupabase,
+  syncCustomerReturnsToSupabase,
   deleteLedgerEntriesFromSupabase
 } from './services/supabase';
 import { SectionErrorBoundary } from './components/ErrorBoundary';
@@ -1795,7 +1796,7 @@ export default function App() {
     showToast('Customer Return Deleted', 'Inventory & Ledger Restored');
   };
 
-  const handleFixLegacyCreditReturns = () => {
+  const handleFixLegacyCreditReturns = async () => {
     if (!isOnline) { showToast('Offline Mode (Read-Only)', 'Cannot perform write/edit actions while offline.'); return; }
     const res = fixLegacyCreditSaleReturns(
       customerReturns,
@@ -1811,9 +1812,47 @@ export default function App() {
     setCustomerLedger(res.updatedCustomerLedger);
     setLedgerEntries(res.updatedVendorLedger);
     setSales(res.updatedSales);
+
+    if (supabaseConfig.enabled && supabaseConfig.url && supabaseConfig.anonKey) {
+      const client = getSupabaseClient(supabaseConfig);
+      if (client) {
+        try {
+          await deleteLedgerEntriesFromSupabase(
+            client,
+            res.deletedVendorLedgerIds,
+            res.deletedCustomerLedgerIds
+          );
+          const [crSync, custSync, vlSync, salesSync] = await Promise.all([
+            syncCustomerReturnsToSupabase(client, res.updatedReturns),
+            syncCustomersToSupabase(client, customers, res.updatedCustomerLedger),
+            syncVendorLedgerToSupabase(client, res.updatedVendorLedger),
+            syncSalesToSupabase(client, res.updatedSales),
+          ]);
+          const allOk = crSync.success && custSync.success && vlSync.success && salesSync.success;
+          if (allOk) {
+            if (prevSyncState.current) {
+              prevSyncState.current.customerReturns = res.updatedReturns;
+              prevSyncState.current.customerLedger = res.updatedCustomerLedger;
+              prevSyncState.current.vendorLedger = res.updatedVendorLedger;
+              prevSyncState.current.sales = res.updatedSales;
+            }
+          } else {
+            const firstErr = crSync.error || custSync.error || vlSync.error || salesSync.error;
+            console.warn('Legacy credit return backend sync partial error:', firstErr);
+            showToast('Backend Sync Warning', firstErr || 'Could not confirm all return updates in backend');
+            return;
+          }
+        } catch (err) {
+          console.warn('Immediate legacy credit return backend sync warning:', err);
+          showToast('Backend Sync Warning', 'Saved locally, but backend sync encountered an error');
+          return;
+        }
+      }
+    }
+
     showToast(
       `Fixed ${res.fixedCount} Legacy Credit Return${res.fixedCount === 1 ? '' : 's'}`,
-      'Converted to Khata Credit and removed unbacked cash refund entries'
+      'Converted to Khata Credit and saved to backend'
     );
   };
 
