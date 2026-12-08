@@ -1,7 +1,8 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { Product } from '../types';
 import { formatDimension } from '../services/dimensions';
 import { formatPKR } from '../services/pricing';
+import { printDomElement } from '../services/print';
 import { X, Printer, QrCode, Tag, MapPin, Ruler } from 'lucide-react';
 
 interface LabelPrintModalProps {
@@ -15,10 +16,12 @@ export const LabelPrintModal: React.FC<LabelPrintModalProps> = ({
   onClose,
   product,
 }) => {
+  const labelRef = useRef<HTMLDivElement | null>(null);
+
   if (!isOpen || !product) return null;
 
   const handlePrint = () => {
-    window.print();
+    printDomElement(labelRef.current, `Label - ${product.internalId}`);
   };
 
   const dims = product.dimensions;
@@ -49,6 +52,7 @@ export const LabelPrintModal: React.FC<LabelPrintModalProps> = ({
         <div className="p-4 sm:p-6 space-y-4 sm:space-y-6">
           {/* Printable Card Area */}
           <div
+            ref={labelRef}
             id="printable-label"
             className="border-2 border-dashed border-slate-900 rounded-2xl p-3.5 sm:p-5 bg-white space-y-3 sm:space-y-4 shadow-sm"
           >

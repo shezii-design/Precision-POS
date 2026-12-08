@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { Customer, Demand, DemandFilterOptions, DemandStatus, Product, Sale } from '../types';
+import { printDomElement } from '../services/print';
 import { 
   FileText, 
   Plus, 
@@ -1032,7 +1033,7 @@ export const DemandsPage: React.FC<DemandsPageProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={() => printDomElement(document.getElementById('printable-demand-slip'), `Demand Slip - ${printableDemand.demandNumber}`)}
                 className="px-4.5 py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-black rounded-xl shadow-md flex items-center gap-2 cursor-pointer"
               >
                 <Printer className="w-4 h-4" />

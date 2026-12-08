@@ -2,6 +2,7 @@ import React, { useState, useMemo, useRef } from 'react';
 import { Vendor, ComputedLedgerRow } from '../types';
 import { formatPKR } from '../services/pricing';
 import { downloadVendorLedgerPDF } from '../services/pdfReportGenerator';
+import { printDomElement } from '../services/print';
 import { 
   X, 
   Printer, 
@@ -95,7 +96,7 @@ export const VendorLedgerPrintModal: React.FC<VendorLedgerPrintModalProps> = ({
   if (!isOpen) return null;
 
   const handlePrint = () => {
-    window.print();
+    printDomElement(printRef.current, `Vendor Statement - ${vendor.businessName}`);
   };
 
   const getPeriodTitle = () => {

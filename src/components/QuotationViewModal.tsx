@@ -5,6 +5,7 @@ import {
   getQuotationDaysRemaining, 
   getQuotationEffectiveStatus 
 } from '../services/storage';
+import { printDomElement } from '../services/print';
 import { 
   Printer, 
   X, 
@@ -94,7 +95,7 @@ export const QuotationViewModal: React.FC<QuotationViewModalProps> = ({
   const isConverted = effectiveStatus === 'converted';
 
   const handlePrint = () => {
-    window.print();
+    printDomElement(printAreaRef.current, `Quotation ${quotation.quotationNumber}`);
   };
 
   return (

@@ -12,6 +12,7 @@ import {
   PackageMinus
 } from 'lucide-react';
 import { CustomerReturn, VendorReturn } from '../types';
+import { printDomElement } from '../services/print';
 
 interface ReturnVoucherModalProps {
   isOpen: boolean;
@@ -59,7 +60,7 @@ export const ReturnVoucherModal: React.FC<ReturnVoucherModalProps> = ({
   const deduction = isCustomerReturn ? customerReturn?.deductionOrRestockFee || 0 : 0;
 
   const handlePrint = () => {
-    window.print();
+    printDomElement(printRef.current, `${noteNumber} - ${partyName || 'Return Voucher'}`);
   };
 
   return (

@@ -2,6 +2,7 @@ import React, { useRef, useMemo } from 'react';
 import { Purchase, PurchaseItem, Vendor, VendorReturn } from '../types';
 import { formatPKR } from '../services/pricing';
 import { isMatchingPurchaseId, isMatchingReturnItem } from '../services/storage';
+import { printDomElement } from '../services/print';
 import { 
   Printer, 
   Download, 
@@ -115,7 +116,7 @@ export const PurchaseInvoiceModal: React.FC<PurchaseInvoiceModalProps> = ({
   });
 
   const handlePrint = () => {
-    window.print();
+    printDomElement(printContainerRef.current, `Purchase Bill ${purchase.billNumber || purchase.id} - ${purchase.vendorName}`);
   };
 
   const handleDownloadHTML = () => {

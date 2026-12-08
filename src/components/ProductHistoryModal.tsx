@@ -9,6 +9,7 @@ import {
 } from '../types';
 import { formatPKR } from '../services/pricing';
 import { ProductStockTrendGraph } from './ProductStockTrendGraph';
+import { printDomElement } from '../services/print';
 import { 
   History, 
   Search, 
@@ -479,7 +480,7 @@ export const ProductHistoryModal: React.FC<ProductHistoryModalProps> = ({
 
   // Print function
   const handlePrint = () => {
-    window.print();
+    printDomElement(printAreaRef.current, `Product History - ${product?.internalId || ''}`);
   };
 
   if (!isOpen || !product) return null;
@@ -542,7 +543,7 @@ export const ProductHistoryModal: React.FC<ProductHistoryModalProps> = ({
           </div>
 
           {/* Action buttons on header */}
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0 print:hidden">
             <button
               type="button"
               onClick={() => setShowTrendGraph(!showTrendGraph)}

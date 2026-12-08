@@ -10,94 +10,112 @@
   }
 }
 
-@layer utilities {
-  @media print {
-    @page { margin: 1cm; size: A4 portrait; }
-    body { margin: 0; background: white !important; }
+@media screen {
+  #app-print-root {
+    display: none !important;
+  }
+}
 
-    body * {
-      visibility: hidden;
-    }
+@media print {
+  @page {
+    margin: 12mm 10mm;
+    size: A4 portrait;
+  }
 
-    #printable-invoice, #printable-invoice *,
-    #printable-purchase, #printable-purchase *,
-    #printable-purchase-bill, #printable-purchase-bill *,
-    #printable-po, #printable-po *,
-    #printable-label, #printable-label *,
-    #printable-voucher, #printable-voucher *,
-    #customer-ledger-print-modal, #customer-ledger-print-modal *,
-    #vendor-ledger-print-modal, #vendor-ledger-print-modal *,
-    #printable-demand-slip, #printable-demand-slip * {
-      visibility: visible !important;
-    }
+  html,
+  body {
+    margin: 0 !important;
+    padding: 0 !important;
+    background: white !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
 
-    #printable-invoice, #printable-purchase, #printable-purchase-bill, #printable-voucher, #printable-demand-slip {
-      position: absolute;
-      left: 0;
-      top: 0;
-      width: 100%;
-      max-width: 100%;
-      box-sizing: border-box;
-      margin: 0;
-      padding: 0;
-      background: white !important;
-      box-shadow: none !important;
-      overflow: visible !important;
-      max-height: none !important;
-      word-break: break-word;
-    }
+  /* Isolated print-portal mode: hides entire app shell with display:none so 0 blank pages are emitted */
+  html.is-printing-document body > *:not(#app-print-root) {
+    display: none !important;
+  }
 
-    #printable-label {
-      position: absolute;
-      left: 0;
-      top: 0;
-      width: 100%;
-      margin: 0;
-      padding: 24px;
-      border: 2px solid black !important;
-      box-shadow: none !important;
-    }
+  html.is-printing-document #app-print-root {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: white !important;
+    overflow: visible !important;
+  }
 
-    #printable-po {
-      position: absolute;
-      left: 0;
-      top: 0;
-      width: 100%;
-      max-width: 100%;
-      box-sizing: border-box;
-      margin: 0;
-      padding: 0;
-      background: white !important;
-      box-shadow: none !important;
-      overflow: visible !important;
-      max-height: none !important;
-      word-break: break-word;
-    }
+  html.is-printing-document #app-print-root * {
+    visibility: visible !important;
+  }
 
-    table {
-      width: 100% !important;
-      min-width: 0 !important;
-      table-layout: auto !important;
-      border-collapse: collapse !important;
-    }
+  html.is-printing-document #app-print-root .overflow-hidden,
+  html.is-printing-document #app-print-root .overflow-x-auto,
+  html.is-printing-document #app-print-root .overflow-y-auto {
+    overflow: visible !important;
+    max-height: none !important;
+  }
 
-    tr {
-      page-break-inside: avoid !important;
-      break-inside: avoid !important;
-    }
+  .print\:hidden,
+  .no-print {
+    display: none !important;
+  }
 
-    thead {
-      display: table-header-group !important;
-    }
+  #printable-invoice,
+  #printable-purchase,
+  #printable-purchase-bill,
+  #printable-po,
+  #printable-voucher,
+  #printable-demand-slip {
+    position: static !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: white !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+    max-height: none !important;
+    word-break: break-word;
+  }
 
-    tbody {
-      page-break-inside: auto !important;
-      break-inside: auto !important;
-    }
+  #printable-label {
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 24px !important;
+    border: 2px solid black !important;
+    box-shadow: none !important;
+  }
 
-    .page-break-before {
-      page-break-before: always !important;
-      break-before: always !important;
-    }
+  table {
+    width: 100% !important;
+    min-width: 0 !important;
+    table-layout: auto !important;
+    border-collapse: collapse !important;
+  }
+
+  tr {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  thead {
+    display: table-header-group !important;
+  }
+
+  tbody {
+    page-break-inside: auto !important;
+    break-inside: auto !important;
+  }
+
+  .page-break-before {
+    page-break-before: always !important;
+    break-before: always !important;
   }
 }

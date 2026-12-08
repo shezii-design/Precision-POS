@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { PurchaseOrder, Vendor } from '../types';
 import { exportPurchaseOrderToExcel } from '../services/excel';
+import { printDomElement } from '../services/print';
 import { 
   X, 
   Printer, 
@@ -83,103 +84,10 @@ export const PurchaseOrderViewModal: React.FC<PurchaseOrderViewModalProps> = ({
   };
 
   const handlePrint = () => {
-    const printArea = printAreaRef.current;
-    if (!printArea) {
-      window.print();
-      return;
-    }
-
-    // Create an isolated hidden iframe to prevent parent layout from creating blank pages
-    const iframe = document.createElement('iframe');
-    iframe.style.position = 'fixed';
-    iframe.style.right = '0';
-    iframe.style.bottom = '0';
-    iframe.style.width = '0';
-    iframe.style.height = '0';
-    iframe.style.border = '0';
-    iframe.setAttribute('title', 'PO Print Frame');
-    document.body.appendChild(iframe);
-
-    const doc = iframe.contentWindow?.document;
-    if (!doc) {
-      window.print();
-      return;
-    }
-
-    const clone = printArea.cloneNode(true) as HTMLElement;
-    clone.querySelectorAll('.print\\:hidden').forEach(el => el.remove());
-
-    // Gather existing stylesheets to retain fonts, Tailwind CSS styles, and badges
-    const styles = Array.from(document.querySelectorAll('style, link[rel="stylesheet"]'))
-      .map(tag => tag.outerHTML)
-      .join('\n');
-
-    doc.open();
-    doc.write(`
-      <!DOCTYPE html>
-      <html>
-        <head>
-          <title>${po.poNumber} - ${viewMode === 'vendor' ? 'Purchase Order (Supplier Copy)' : 'Purchase Order & Goods Note'}</title>
-          ${styles}
-          <style>
-            @page {
-              size: A4 portrait;
-              margin: 12mm 10mm;
-            }
-            html, body {
-              background: #ffffff !important;
-              color: #0f172a !important;
-              margin: 0 !important;
-              padding: 0 !important;
-              font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-              -webkit-print-color-adjust: exact;
-              print-color-adjust: exact;
-            }
-            #printable-po {
-              position: static !important;
-              max-height: none !important;
-              overflow: visible !important;
-              padding: 0 !important;
-              width: 100% !important;
-            }
-            table {
-              width: 100% !important;
-              border-collapse: collapse !important;
-              page-break-inside: auto !important;
-            }
-            tr {
-              page-break-inside: avoid !important;
-              break-inside: avoid !important;
-            }
-            thead {
-              display: table-header-group !important;
-            }
-            tbody {
-              page-break-inside: auto !important;
-            }
-            .print\\:hidden {
-              display: none !important;
-            }
-          </style>
-        </head>
-        <body>
-          <div style="width: 100%; padding: 8px;">
-            ${clone.innerHTML}
-          </div>
-        </body>
-      </html>
-    `);
-    doc.close();
-
-    setTimeout(() => {
-      iframe.contentWindow?.focus();
-      iframe.contentWindow?.print();
-      setTimeout(() => {
-        if (document.body.contains(iframe)) {
-          document.body.removeChild(iframe);
-        }
-      }, 2000);
-    }, 250);
+    printDomElement(
+      printAreaRef.current,
+      `${po.poNumber} - ${viewMode === 'vendor' ? 'Purchase Order (Supplier Copy)' : 'Purchase Order & Goods Note'}`
+    );
   };
 
   const getStatusBadge = () => {

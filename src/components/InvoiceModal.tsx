@@ -3,6 +3,7 @@ import { CustomerReturn, GlobalPricingSettings, Sale, SaleItem } from '../types'
 import { formatPKR } from '../services/pricing';
 import { formatItemInvoiceName } from '../services/sales';
 import { getStoredPricingSettings, isMatchingSaleId, isMatchingReturnItem } from '../services/storage';
+import { printDomElement } from '../services/print';
 import { 
   Printer, 
   Download, 
@@ -176,7 +177,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   });
 
   const handlePrint = () => {
-    window.print();
+    printDomElement(printContainerRef.current, `Invoice ${sale.id} - ${sale.customerName}`);
   };
 
   const handleDownloadHTML = () => {
