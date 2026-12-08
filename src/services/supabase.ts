@@ -1191,6 +1191,9 @@ export async function executeCustomerReturnTransactionSupabase(
           payment_method: returnRecord.refundMethod === 'bank_refund' ? 'Bank Transfer' : 'Cash',
           created_at: new Date().toISOString(),
         }, { onConflict: 'id' });
+      } else {
+        await client.from('customer_ledger').delete().eq('id', `CLE-CR-PAY-${returnRecord.id}`);
+        await client.from('vendor_ledger').delete().eq('id', `VLE-CR-PAY-${returnRecord.id}`);
       }
     }
 
@@ -5495,7 +5498,21 @@ export async function deleteLedgerEntriesFromSupabase(
       await client.from('customer_ledger').delete().in('id', customerLedgerIds);
     }
   } catch (err) {
-    console.warn('Failed to delete stale opening balance ledger entries from Supabase:', err);
+    console.warn('Failed to delete stale ledger entries from Supabase:', err);
+  }
+}
+
+export async function deleteCustomerReturnFromSupabase(
+  client: SupabaseClient,
+  returnId: string,
+  vendorLedgerIds: string[] = [],
+  customerLedgerIds: string[] = []
+): Promise<void> {
+  try {
+    await deleteLedgerEntriesFromSupabase(client, vendorLedgerIds, customerLedgerIds);
+    await client.from('customer_returns').delete().eq('id', returnId);
+  } catch (err) {
+    console.warn('Failed to delete customer return from Supabase:', err);
   }
 }
 

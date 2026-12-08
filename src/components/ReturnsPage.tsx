@@ -35,7 +35,11 @@ import {
   VendorLedgerEntry,
   VendorReturn 
 } from '../types';
-import { isUnpaidCreditSaleForReturn } from '../services/storage';
+import {
+  isUnpaidCreditSaleForReturn,
+  isCustomerReturnCashSettledMethod,
+  isCustomerReturnCashRefundLedgerEntry,
+} from '../services/storage';
 
 interface ReturnsPageProps {
   customerReturns: CustomerReturn[];
@@ -257,17 +261,15 @@ export const ReturnsPage: React.FC<ReturnsPageProps> = ({
   const legacyCreditReturnIds = useMemo(() => {
     const ids = new Set<string>();
     for (const cr of customerReturns) {
-      const isCashMethod =
-        cr.refundMethod === 'cash_refund' ||
-        cr.refundMethod === 'bank_refund' ||
-        (cr as any).refundMethod === 'cash';
-      const hasCashRefundLedger = customerLedger.some(
-        e => e.referenceId === cr.id && e.type === 'cash_refund'
-      );
-      if (
+      const isCashMethod = isCustomerReturnCashSettledMethod(cr.refundMethod);
+      const hasCashRefundLedger =
+        customerLedger.some(e => isCustomerReturnCashRefundLedgerEntry(e, cr)) ||
+        vendorLedger.some(e => isCustomerReturnCashRefundLedgerEntry(e, cr));
+      const isUnpaidCredit =
         (isCashMethod || hasCashRefundLedger) &&
-        isUnpaidCreditSaleForReturn(cr, sales, customerLedger, vendorLedger)
-      ) {
+        isUnpaidCreditSaleForReturn(cr, sales, customerLedger, vendorLedger);
+      const hasOrphanedRefund = !isCashMethod && hasCashRefundLedger;
+      if (isUnpaidCredit || hasOrphanedRefund) {
         ids.add(cr.id);
       }
     }

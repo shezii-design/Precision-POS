@@ -65,6 +65,9 @@ import {
   recordCustomerReturnAndUpdateInventory,
   deleteCustomerReturnAndUpdateAll,
   fixLegacyCreditSaleReturns,
+  purgeOrphanedKhataReturnRefundEntries,
+  isCustomerReturnCashSettledMethod,
+  isCustomerReturnCashRefundLedgerEntry,
   recordVendorReturnAndUpdateInventory,
   deleteVendorReturnAndUpdateAll,
   recordQuotation,
@@ -152,7 +155,8 @@ import {
   syncVendorLedgerToSupabase,
   syncCustomersToSupabase,
   syncCustomerReturnsToSupabase,
-  deleteLedgerEntriesFromSupabase
+  deleteLedgerEntriesFromSupabase,
+  deleteCustomerReturnFromSupabase
 } from './services/supabase';
 import { SectionErrorBoundary } from './components/ErrorBoundary';
 
@@ -1720,11 +1724,55 @@ export default function App() {
       setCustomers(recorded.updatedCustomers);
       setCustomerLedger(recorded.updatedLedger);
       setSales(recorded.updatedSales);
-      if (recorded.updatedVendorLedger) {
-        setLedgerEntries(recorded.updatedVendorLedger);
-      } else if (rolledBack.updatedVendorLedger) {
-        setLedgerEntries(rolledBack.updatedVendorLedger);
+      setLedgerEntries(recorded.updatedVendorLedger || rolledBack.updatedVendorLedger || ledgerEntries);
+
+      // Persist edited return & clean up any stale cash_refund rows in Supabase if switched to Khata Credit
+      if (supabaseConfig.enabled && supabaseConfig.url && supabaseConfig.anonKey) {
+        const client = getSupabaseClient(supabaseConfig);
+        if (client) {
+          const nextVendorLedger = recorded.updatedVendorLedger || rolledBack.updatedVendorLedger || ledgerEntries;
+          const deletedCustIds: string[] = [];
+          const deletedVendIds: string[] = [];
+          if (!isCustomerReturnCashSettledMethod(returnDoc.refundMethod)) {
+            customerLedger.forEach(e => {
+              if (isCustomerReturnCashRefundLedgerEntry(e, returnDoc) && e.id) {
+                deletedCustIds.push(e.id);
+              }
+            });
+            ledgerEntries.forEach(e => {
+              if (isCustomerReturnCashRefundLedgerEntry(e, returnDoc) && e.id) {
+                deletedVendIds.push(e.id);
+              }
+            });
+            if (!deletedCustIds.includes(`CLE-CR-PAY-${returnDoc.id}`)) {
+              deletedCustIds.push(`CLE-CR-PAY-${returnDoc.id}`);
+            }
+            if (!deletedVendIds.includes(`VLE-CR-PAY-${returnDoc.id}`)) {
+              deletedVendIds.push(`VLE-CR-PAY-${returnDoc.id}`);
+            }
+          }
+          Promise.all([
+            deleteLedgerEntriesFromSupabase(client, deletedVendIds, deletedCustIds),
+            syncCustomerReturnsToSupabase(client, recorded.updatedReturns),
+            syncCustomersToSupabase(client, recorded.updatedCustomers, recorded.updatedLedger),
+            syncVendorLedgerToSupabase(client, nextVendorLedger),
+            syncSalesToSupabase(client, recorded.updatedSales),
+          ])
+            .then(() => {
+              if (prevSyncState.current) {
+                prevSyncState.current.customerReturns = recorded.updatedReturns;
+                prevSyncState.current.customers = recorded.updatedCustomers;
+                prevSyncState.current.customerLedger = recorded.updatedLedger;
+                prevSyncState.current.vendorLedger = nextVendorLedger;
+                prevSyncState.current.sales = recorded.updatedSales;
+              }
+            })
+            .catch(err => {
+              console.warn('Immediate customer return edit sync warning:', err);
+            });
+        }
       }
+
       showToast(`Customer Return ${returnDoc.returnNumber} Updated`, `Credit Note: Rs. ${returnDoc.totalRefundAmount.toLocaleString()}`);
     } else {
       const res = recordCustomerReturnAndUpdateInventory(
@@ -1777,6 +1825,7 @@ export default function App() {
 
   const handleDeleteCustomerReturn = (returnId: string) => {
     if (!isOnline) { showToast('Offline Mode (Read-Only)', 'Cannot perform write/edit actions while offline.', ); return; }
+    const targetReturn = customerReturns.find(r => r.id === returnId);
     const res = deleteCustomerReturnAndUpdateAll(
       returnId,
       products,
@@ -1793,6 +1842,42 @@ export default function App() {
     if (res.updatedVendorLedger) {
       setLedgerEntries(res.updatedVendorLedger);
     }
+
+    if (supabaseConfig.enabled && supabaseConfig.url && supabaseConfig.anonKey) {
+      const client = getSupabaseClient(supabaseConfig);
+      if (client) {
+        const delCustIds = customerLedger
+          .filter(e =>
+            e.referenceId === returnId ||
+            e.id === `CLE-CR-${returnId}` ||
+            e.id === `CLE-CR-PAY-${returnId}` ||
+            (targetReturn && isCustomerReturnCashRefundLedgerEntry(e, targetReturn))
+          )
+          .map(e => e.id)
+          .filter(Boolean);
+        const delVendIds = ledgerEntries
+          .filter(e =>
+            e.referenceId === returnId ||
+            e.id === `VLE-CR-${returnId}` ||
+            e.id === `VLE-CR-PAY-${returnId}` ||
+            (targetReturn && isCustomerReturnCashRefundLedgerEntry(e, targetReturn))
+          )
+          .map(e => e.id)
+          .filter(Boolean);
+        deleteCustomerReturnFromSupabase(client, returnId, delVendIds, delCustIds)
+          .then(() => {
+            if (prevSyncState.current) {
+              prevSyncState.current.customerReturns = res.updatedReturns;
+              prevSyncState.current.customerLedger = res.updatedLedger;
+              prevSyncState.current.vendorLedger = res.updatedVendorLedger || ledgerEntries;
+            }
+          })
+          .catch(err => {
+            console.warn('Immediate delete customer return sync warning:', err);
+          });
+      }
+    }
+
     showToast('Customer Return Deleted', 'Inventory & Ledger Restored');
   };
 
@@ -2267,6 +2352,15 @@ export default function App() {
   // Initial pull from cloud on mount
   useEffect(() => {
     if (!supabaseConfig.enabled || !supabaseConfig.url || !supabaseConfig.anonKey) {
+      const localPurge = purgeOrphanedKhataReturnRefundEntries(
+        getStoredCustomerReturns(),
+        getStoredCustomerLedger(),
+        getStoredVendorLedgerEntries()
+      );
+      if (localPurge.purgedCount > 0) {
+        setCustomerLedger(localPurge.updatedCustomerLedger);
+        setLedgerEntries(localPurge.updatedVendorLedger);
+      }
       setIsInitialPullComplete(true);
       return;
     }
@@ -2275,9 +2369,23 @@ export default function App() {
       const client = getSupabaseClient(supabaseConfig);
       if (client) {
         fetchAllFromSupabase(client)
-          .then(res => {
+          .then(async res => {
             if (res.success && res.data) {
               handleImportFullBackup(res.data, true);
+              const pulledPurge = purgeOrphanedKhataReturnRefundEntries(
+                getStoredCustomerReturns(),
+                getStoredCustomerLedger(),
+                getStoredVendorLedgerEntries()
+              );
+              if (pulledPurge.purgedCount > 0) {
+                setCustomerLedger(pulledPurge.updatedCustomerLedger);
+                setLedgerEntries(pulledPurge.updatedVendorLedger);
+                await deleteLedgerEntriesFromSupabase(
+                  client,
+                  pulledPurge.deletedVendorLedgerIds,
+                  pulledPurge.deletedCustomerLedgerIds
+                );
+              }
               const currentDevices = getStoredRegisteredDevices();
               prevSyncState.current = {
                 products: getStoredProducts(),
