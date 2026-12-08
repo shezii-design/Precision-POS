@@ -3003,6 +3003,7 @@ export default function App() {
             products={products}
             sales={sales}
             purchases={purchases}
+            customers={customers}
             velocityMap={velocityMap}
             velocitySummary={velocitySummary}
             onOpenProductHistory={(product) => {
@@ -3711,7 +3712,7 @@ export default function App() {
                 className={`px-2.5 py-1.5 rounded-lg transition-all text-center cursor-pointer shrink-0 flex items-center gap-1 ${
                   velocityFilter === 'fast' ? 'bg-emerald-600 text-white shadow-xs font-black' : 'text-slate-600 hover:text-slate-900'
                 }`}
-                title="Fast Selling items (high monthly volume)"
+                title="Fast Moving (Last sale within 30 days & at least 3 sales in the last 90 days)"
               >
                 <Flame className="w-3.5 h-3.5" />
                 <span>Fast ({velocitySummary.fastMoversCount})</span>
@@ -3722,7 +3723,7 @@ export default function App() {
                 className={`px-2.5 py-1.5 rounded-lg transition-all text-center cursor-pointer shrink-0 flex items-center gap-1 ${
                   velocityFilter === 'moderate' ? 'bg-blue-600 text-white shadow-xs font-black' : 'text-slate-600 hover:text-slate-900'
                 }`}
-                title="Steady Movers with balanced stock cover"
+                title="Steady Moving (Sold in the last 90 days, doesn't meet Fast rule)"
               >
                 <Zap className="w-3.5 h-3.5" />
                 <span>Steady ({velocitySummary.moderateCount})</span>
@@ -3733,7 +3734,7 @@ export default function App() {
                 className={`px-2.5 py-1.5 rounded-lg transition-all text-center cursor-pointer shrink-0 flex items-center gap-1 ${
                   velocityFilter === 'slow' ? 'bg-amber-600 text-white shadow-xs font-black' : 'text-slate-600 hover:text-slate-900'
                 }`}
-                title="Slow moving items with high days of cover"
+                title="Slow Moving (Last sale 91–180 days ago)"
               >
                 <Clock className="w-3.5 h-3.5" />
                 <span>Slow ({velocitySummary.slowMoversCount})</span>
@@ -3747,7 +3748,7 @@ export default function App() {
                 className={`px-2.5 py-1.5 rounded-lg transition-all text-center cursor-pointer shrink-0 flex items-center gap-1 ${
                   velocityFilter === 'dead' ? 'bg-purple-600 text-white shadow-xs font-black' : 'text-slate-600 hover:text-slate-900'
                 }`}
-                title="Dead Stock items (no sales in 60+ days)"
+                title="Dead Stock (No sale in 180+ days, or never sold since stocked)"
               >
                 <PackageX className="w-3.5 h-3.5" />
                 <span>Dead ({velocitySummary.deadStockCount})</span>

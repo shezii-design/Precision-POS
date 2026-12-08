@@ -2,7 +2,8 @@ import React, { useState, useMemo } from 'react';
 import { 
   StockLog, 
   Product, 
-  StockMovementType 
+  StockMovementType,
+  SystemAuditLog
 } from '../types';
 import { 
   ClipboardList, 
@@ -36,10 +37,16 @@ import {
   ShieldCheck,
   RotateCcw
 } from 'lucide-react';
-import { exportAuditLogsToExcel, exportAuditLogsToCSV } from '../services/excel';
+import {
+  exportAuditLogsToExcel,
+  exportAuditLogsToCSV,
+  exportSystemAuditLogsToExcel,
+  exportSystemAuditLogsToCSV
+} from '../services/excel';
 
 interface InventoryAuditLogProps {
   logs?: StockLog[];
+  systemAuditLogs?: SystemAuditLog[];
   products?: Product[];
   onRefresh?: () => void;
   onOpenAdjustModal?: (product: Product) => void;
@@ -47,12 +54,22 @@ interface InventoryAuditLogProps {
 
 export const InventoryAuditLog: React.FC<InventoryAuditLogProps> = ({
   logs = [],
+  systemAuditLogs = [],
   products = [],
   onRefresh,
   onOpenAdjustModal,
 }) => {
   const safeLogs = logs || [];
+  const safeSystemLogs = systemAuditLogs || [];
   const safeProducts = products || [];
+
+  // Active Audit View Mode
+  const [auditTab, setAuditTab] = useState<'stock' | 'financial'>('stock');
+
+  // System/Financial Audit Filters
+  const [sysSearch, setSysSearch] = useState('');
+  const [sysActionFilter, setSysActionFilter] = useState<string>('all');
+  const [sysEntityFilter, setSysEntityFilter] = useState<string>('all');
 
   // Search and Filter States
   const [searchTerm, setSearchTerm] = useState('');
@@ -78,6 +95,32 @@ export const InventoryAuditLog: React.FC<InventoryAuditLogProps> = ({
 
   // Export dropdown state
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
+
+  const filteredSystemLogs = useMemo(() => {
+    return safeSystemLogs.filter(item => {
+      if (!item) return false;
+      if (sysActionFilter !== 'all' && item.action !== sysActionFilter) return false;
+      if (sysEntityFilter !== 'all' && item.entityType !== sysEntityFilter) return false;
+      if (sysSearch.trim()) {
+        const q = sysSearch.toLowerCase().trim();
+        const hay = [
+          item.referenceNumber,
+          item.entityId,
+          item.partyName,
+          item.summary,
+          item.reason,
+          item.performedBy,
+          item.reversalId,
+          item.entityType,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [safeSystemLogs, sysActionFilter, sysEntityFilter, sysSearch]);
 
   // Unique locations from products and logs
   const availableLocations = useMemo(() => {
@@ -319,6 +362,14 @@ export const InventoryAuditLog: React.FC<InventoryAuditLogProps> = ({
           icon: Layers,
           tag: 'OPENING',
         };
+      case 'void_reversal':
+        return {
+          label: 'Void Reversal',
+          bg: 'bg-rose-50 text-rose-700 border-rose-200',
+          dot: 'bg-rose-500',
+          icon: RotateCcw,
+          tag: 'VOID REVERSAL',
+        };
       case 'delete_rollback':
         return {
           label: 'Deleted Rollback',
@@ -364,18 +415,18 @@ export const InventoryAuditLog: React.FC<InventoryAuditLogProps> = ({
             <div>
               <div className="flex items-center gap-2.5 flex-wrap">
                 <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">
-                  Inventory Audit Log
+                  System &amp; Inventory Audit Log
                 </h1>
-                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold bg-slate-200 text-slate-700 border border-slate-200">
-                  {safeLogs.length} Total Records
+                <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-bold bg-slate-200 text-slate-700 border border-slate-200 font-mono tabular-nums">
+                  {auditTab === 'stock' ? `${safeLogs.length} Stock Events` : `${safeSystemLogs.length} Audit Events`}
                 </span>
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                  Real-time Transparent Ledger
+                  Immutable Ledger
                 </span>
               </div>
               <p className="text-sm text-slate-500 mt-1 max-w-2xl">
-                Comprehensive, immutable record of every product movement across sales, purchases, cargo inward, customer/vendor returns, and manual physical audits with before/after stock snapshots.
+                Complete audit trail of stock movements plus all voided documents, cash reversals, Roznamcha entries, and daily closings.
               </p>
             </div>
           </div>
@@ -387,7 +438,7 @@ export const InventoryAuditLog: React.FC<InventoryAuditLogProps> = ({
                 id="btn-refresh-audit-logs"
                 onClick={onRefresh}
                 title="Refresh logs from local storage"
-                className="inline-flex items-center justify-center p-2.5 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-300 hover:text-slate-900 transition-colors"
+                className="inline-flex items-center justify-center p-2.5 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-300 hover:text-slate-900 transition-colors cursor-pointer"
               >
                 <RefreshCw className="w-4 h-4" />
               </button>
@@ -398,7 +449,7 @@ export const InventoryAuditLog: React.FC<InventoryAuditLogProps> = ({
               <button
                 id="btn-export-audit-menu"
                 onClick={() => setIsExportMenuOpen(!isExportMenuOpen)}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 text-white hover:bg-slate-800 text-sm font-semibold shadow-sm transition-colors"
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 text-white hover:bg-slate-800 text-sm font-semibold shadow-sm transition-colors cursor-pointer"
               >
                 <Download className="w-4 h-4" />
                 <span>Export Audit Log</span>
@@ -406,31 +457,33 @@ export const InventoryAuditLog: React.FC<InventoryAuditLogProps> = ({
               </button>
 
               {isExportMenuOpen && (
-                <div className="absolute right-0 mt-2 w-56 bg-white rounded-2xl shadow-xl border border-slate-200 py-2 z-30 animate-in fade-in zoom-in-95 duration-100">
+                <div className="absolute right-0 mt-2 w-60 bg-white rounded-2xl shadow-xl border border-slate-200 py-2 z-30 animate-in fade-in zoom-in-95 duration-100">
                   <div className="px-3 py-1.5 text-[11px] font-bold text-slate-400 uppercase tracking-wider">
-                    Export Filtered ({sortedLogs.length} rows)
+                    Export {auditTab === 'stock' ? `Stock (${sortedLogs.length} rows)` : `Financial & Voids (${filteredSystemLogs.length} rows)`}
                   </div>
                   <button
                     id="btn-export-excel"
                     onClick={() => {
-                      exportAuditLogsToExcel(sortedLogs);
+                      if (auditTab === 'stock') exportAuditLogsToExcel(sortedLogs);
+                      else exportSystemAuditLogsToExcel(filteredSystemLogs);
                       setIsExportMenuOpen(false);
                     }}
-                    className="w-full text-left px-3.5 py-2.5 text-sm text-slate-700 hover:bg-emerald-50 hover:text-emerald-800 flex items-center gap-2.5 transition-colors"
+                    className="w-full text-left px-3.5 py-2.5 text-sm text-slate-700 hover:bg-emerald-50 hover:text-emerald-800 flex items-center gap-2.5 transition-colors cursor-pointer"
                   >
                     <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
                     <div>
                       <div className="font-semibold">Microsoft Excel (.xlsx)</div>
-                      <div className="text-[11px] text-slate-500">Includes formatted columns & formulas</div>
+                      <div className="text-[11px] text-slate-500">Formatted audit spreadsheet</div>
                     </div>
                   </button>
                   <button
                     id="btn-export-csv"
                     onClick={() => {
-                      exportAuditLogsToCSV(sortedLogs);
+                      if (auditTab === 'stock') exportAuditLogsToCSV(sortedLogs);
+                      else exportSystemAuditLogsToCSV(filteredSystemLogs);
                       setIsExportMenuOpen(false);
                     }}
-                    className="w-full text-left px-3.5 py-2.5 text-sm text-slate-700 hover:bg-blue-50 hover:text-blue-800 flex items-center gap-2.5 transition-colors"
+                    className="w-full text-left px-3.5 py-2.5 text-sm text-slate-700 hover:bg-blue-50 hover:text-blue-800 flex items-center gap-2.5 transition-colors cursor-pointer"
                   >
                     <FileText className="w-4 h-4 text-blue-600" />
                     <div>
@@ -444,8 +497,40 @@ export const InventoryAuditLog: React.FC<InventoryAuditLogProps> = ({
           </div>
         </div>
 
+        {/* Underline Audit Mode Switcher */}
+        <div className="mt-5 border-b border-slate-200 flex items-center gap-6 text-xs font-bold">
+          <button
+            type="button"
+            onClick={() => { setAuditTab('stock'); setIsExportMenuOpen(false); }}
+            className={`pb-3 border-b-2 transition-colors flex items-center gap-2 cursor-pointer ${
+              auditTab === 'stock'
+                ? 'border-red-600 text-slate-900'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Box className="w-4 h-4" />
+            <span>Stock Movement Audit</span>
+            <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[11px]">{safeLogs.length}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => { setAuditTab('financial'); setIsExportMenuOpen(false); }}
+            className={`pb-3 border-b-2 transition-colors flex items-center gap-2 cursor-pointer ${
+              auditTab === 'financial'
+                ? 'border-red-600 text-slate-900'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <RotateCcw className="w-4 h-4" />
+            <span>Financial, Void &amp; Roznamcha Audit</span>
+            <span className="px-2 py-0.5 rounded bg-rose-50 text-rose-700 font-mono text-[11px]">{safeSystemLogs.length}</span>
+          </button>
+        </div>
+
+        {auditTab === 'stock' && (
+          <>
         {/* 2. Key Audit Metrics Ribbon */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3 mt-6 pt-6 border-t border-slate-100">
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3 mt-5">
           <div className="p-3.5 bg-slate-200 rounded-xl border border-slate-100">
             <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">Total Audits</span>
             <span className="text-lg font-black text-slate-900 mt-0.5 block">{metrics.totalMovements}</span>
@@ -494,8 +579,159 @@ export const InventoryAuditLog: React.FC<InventoryAuditLogProps> = ({
             <span className="text-[11px] text-amber-700/80">{metrics.purchasesCount} Purchases • {metrics.adjustmentsCount} Audits</span>
           </div>
         </div>
+          </>
+        )}
       </div>
 
+      {auditTab === 'financial' ? (
+        <div className="space-y-4">
+          {/* Financial & Void Audit Filters */}
+          <div className="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-sm grid grid-cols-1 sm:grid-cols-12 gap-3">
+            <div className="sm:col-span-6 relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={sysSearch}
+                onChange={(e) => setSysSearch(e.target.value)}
+                placeholder="Search reference #, customer, supplier, reason, user, or summary..."
+                className="w-full pl-9 pr-3 py-2 text-sm bg-slate-100 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:border-slate-900 text-slate-900"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <select
+                value={sysActionFilter}
+                onChange={(e) => setSysActionFilter(e.target.value)}
+                className="w-full px-3 py-2 text-sm bg-slate-100 border border-slate-200 rounded-xl font-semibold text-slate-800 focus:outline-none"
+              >
+                <option value="all">All Audit Actions ({safeSystemLogs.length})</option>
+                <option value="void">Void &amp; Reversals</option>
+                <option value="create">Cash Book Created</option>
+                <option value="update">Updated</option>
+                <option value="closing">Daily Closings</option>
+                <option value="repair">System Repairs</option>
+              </select>
+            </div>
+            <div className="sm:col-span-3">
+              <select
+                value={sysEntityFilter}
+                onChange={(e) => setSysEntityFilter(e.target.value)}
+                className="w-full px-3 py-2 text-sm bg-slate-100 border border-slate-200 rounded-xl font-semibold text-slate-800 focus:outline-none"
+              >
+                <option value="all">All Modules</option>
+                <option value="sale">Sales Invoices</option>
+                <option value="purchase">Purchases</option>
+                <option value="purchase_order">Purchase Orders</option>
+                <option value="expense">Operating Expenses</option>
+                <option value="customer_return">Customer Returns</option>
+                <option value="vendor_return">Vendor Returns</option>
+                <option value="customer_ledger">Customer Khata</option>
+                <option value="vendor_ledger">Vendor Khata</option>
+                <option value="cash_book">Roznamcha Cash Book</option>
+                <option value="daily_closing">Daily Closings</option>
+                <option value="customer">Customers</option>
+                <option value="vendor">Vendors</option>
+                <option value="product">Products / Catalog</option>
+                <option value="quotation">Quotations</option>
+                <option value="demand">Demands</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+            {filteredSystemLogs.length === 0 ? (
+              <div className="p-12 text-center">
+                <ShieldCheck className="w-10 h-10 text-slate-300 mx-auto mb-3" />
+                <h3 className="text-base font-bold text-slate-800">No System or Void Audit Records Yet</h3>
+                <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
+                  Every voided transaction, cash book entry, daily cash count closing, and reversal automatically logs an immutable entry here.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse min-w-[920px] text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-100 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                      <th className="py-3 px-4">Timestamp</th>
+                      <th className="py-3 px-4">Action &amp; Module</th>
+                      <th className="py-3 px-4">Reference # &amp; Party</th>
+                      <th className="py-3 px-4 text-right">Doc Value</th>
+                      <th className="py-3 px-4 text-right">Cash Impact (Drawer / Bank)</th>
+                      <th className="py-3 px-4">Summary &amp; Reason</th>
+                      <th className="py-3 px-4">By</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredSystemLogs.map((l) => {
+                      const dObj = new Date(l.timestamp);
+                      const isVoid = l.action === 'void' || l.action === 'reversal' || l.action === 'daily_closing_void';
+                      const cashImp = l.cashImpact ?? 0;
+                      return (
+                        <tr key={l.id} className="hover:bg-slate-50">
+                          <td className="py-3 px-4 whitespace-nowrap font-mono">
+                            <div className="font-bold text-slate-800">
+                              {!isNaN(dObj.getTime()) ? dObj.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : l.timestamp}
+                            </div>
+                            <div className="text-[10px] text-slate-500">
+                              {!isNaN(dObj.getTime()) ? dObj.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: true }) : ''}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <span className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold uppercase border ${
+                              isVoid
+                                ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                : l.action === 'closing' || l.action === 'daily_closing'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                  : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            }`}>
+                              {l.action.replace(/_/g, ' ')}
+                            </span>
+                            <div className="text-[11px] font-semibold text-slate-500 mt-1 capitalize">
+                              {l.entityType.replace(/_/g, ' ')}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="font-mono font-bold text-slate-900">{l.referenceNumber || l.entityId}</div>
+                            {l.partyName && <div className="text-slate-600 truncate max-w-[200px]">{l.partyName}</div>}
+                            {l.reversalId && (
+                              <div className="text-[10px] font-mono text-rose-600 mt-0.5">Rev: {l.reversalId}</div>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                            {l.amount !== undefined ? `₨ ${Math.round(l.amount).toLocaleString()}` : '—'}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                            {cashImp !== 0 ? (
+                              <span className={`font-bold ${cashImp > 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                                {cashImp > 0 ? '+' : ''}₨ {Math.round(cashImp).toLocaleString()}
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">₨ 0</span>
+                            )}
+                            {((l.drawerImpact ?? 0) !== 0 || (l.bankImpact ?? 0) !== 0) && (
+                              <div className="text-[10px] text-slate-500">
+                                {(l.drawerImpact ?? 0) !== 0 ? `Drw: ${Math.round(l.drawerImpact || 0).toLocaleString()} ` : ''}
+                                {(l.bankImpact ?? 0) !== 0 ? `Bnk: ${Math.round(l.bankImpact || 0).toLocaleString()}` : ''}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 max-w-[320px]">
+                            <div className="font-semibold text-slate-800">{l.summary}</div>
+                            {l.reason && <div className="text-[11px] text-slate-500 mt-0.5">Reason: {l.reason}</div>}
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap font-semibold text-slate-700">
+                            {l.performedBy || 'Admin'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+      <>
       {/* 3. Filtering Control Panel */}
       <div className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-sm space-y-4">
         <div className="flex items-center justify-between flex-wrap gap-2">
@@ -564,6 +800,7 @@ export const InventoryAuditLog: React.FC<InventoryAuditLogProps> = ({
               <option value="vendor_return">Vendor Returns (Sent Back)</option>
               <option value="manual_adjustment">Manual Audit Adjustments</option>
               <option value="initial_count">Initial Opening Balances</option>
+              <option value="void_reversal">Void &amp; Reversals</option>
               <option value="delete_rollback">Deleted Transaction Rollbacks</option>
             </select>
           </div>
@@ -1351,6 +1588,8 @@ export const InventoryAuditLog: React.FC<InventoryAuditLogProps> = ({
             </div>
           </div>
         </div>
+      )}
+      </>
       )}
     </div>
   );

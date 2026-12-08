@@ -223,10 +223,12 @@ function matchesSaleId(sale: Sale, refId?: string): boolean {
  * Calculates aggregate stats for a list of sales using the unified financial metrics engine.
  */
 export function calculateSalesSummary(
-  sales: Sale[], 
+  salesInput: Sale[], 
   productsMap?: Map<string, Product>,
   customerReturns?: CustomerReturn[]
 ) {
+  const sales = (salesInput || []).filter(s => !s.isVoided && !s.isReversal);
+  const activeReturns = customerReturns ? customerReturns.filter(r => !r.isVoided && !r.isReversal) : undefined;
   // Aggregate return metrics if returns were already baked into individual sales
   let salesLevelReturnsAmount = 0;
   let totalUnitsReturned = 0;
@@ -248,8 +250,8 @@ export function calculateSalesSummary(
 
   // Filter returns that either directly reference one of the sales or were passed as scoped returns
   let effectiveReturns: CustomerReturn[] = [];
-  if (customerReturns && customerReturns.length > 0) {
-    const matchingRet = customerReturns.filter(ret => {
+  if (activeReturns && activeReturns.length > 0) {
+    const matchingRet = activeReturns.filter(ret => {
       if (!ret.saleId) return true; // Ad-hoc returns within scope
       return sales.some(s => matchesSaleId(s, ret.saleId));
     });

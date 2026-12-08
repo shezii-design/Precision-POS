@@ -63,7 +63,9 @@ import * as XLSX from 'xlsx';
 import { calculateSaleCogs } from '../services/sales';
 import { addFinancial, subtractFinancial, roundCurrency, safeFinancialNumber } from '../services/financialMath';
 import { calculateUnifiedMetrics, UNIFIED_EXPENSE_CATEGORIES, buildProductLookupMap } from '../services/unifiedFinancialMetrics';
-import { calculateVendorBalance } from '../services/storage';
+import { calculateVendorBalance, getStoredCashBookEntries, saveStoredCashBookEntries, recordDailyClosingAndAdjust } from '../services/storage';
+import { CashBookEntry } from '../types';
+import { CashBookEntryModal } from './CashBookEntryModal';
 
 export interface SupplierItemPerformance {
   productId: string;
@@ -299,6 +301,28 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
   const [cashJournalFilter, setCashJournalFilter] = useState<'all' | 'inflow' | 'outflow' | 'cash_only' | 'bank_only'>('all');
   const [cashJournalSearch, setCashJournalSearch] = useState<string>('');
   const [cashViewScope, setCashViewScope] = useState<'period' | 'all_time'>('period');
+  const [showCashBookEntryModal, setShowCashBookEntryModal] = useState<boolean>(false);
+  const [showDailyClosingModal, setShowDailyClosingModal] = useState<boolean>(false);
+  const [physicalDrawerCount, setPhysicalDrawerCount] = useState<number | string>('');
+  const [closingNotes, setClosingNotes] = useState<string>('');
+  const [postVarianceAdjustment, setPostVarianceAdjustment] = useState<boolean>(true);
+  const [refreshKey, setRefreshKey] = useState<number>(0);
+
+  const handleSaveCashBookEntry = (entryData: any) => {
+    const list = getStoredCashBookEntries();
+    const entryNumber = entryData.entryNumber || (list.length > 0 ? Math.max(...list.map(e => Number(e.entryNumber) || 0)) + 1 : 1);
+    const newEntry: CashBookEntry = {
+      ...entryData,
+      id: entryData.id || `CBR-${Date.now()}`,
+      entryNumber: typeof entryNumber === 'number' ? entryNumber : parseInt(entryNumber, 10) || 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const updated = [newEntry, ...list];
+    saveStoredCashBookEntries(updated);
+    setRefreshKey(k => k + 1);
+    setShowCashBookEntryModal(false);
+  };
 
   // Expense Modal State
   const [showExpenseModal, setShowExpenseModal] = useState<boolean>(false);
@@ -863,6 +887,27 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
       }
     }
 
+    // 9. Manual Roznamcha Cash Book Entries (Manual business/personal, owner, loan, contra transfers)
+    const storedCbEntries = getStoredCashBookEntries();
+    for (const cb of storedCbEntries) {
+      if (cb.isVoided && !cb.isReversal) continue;
+      const amt = Number(cb.amount) || 0;
+      if (amt <= 0) continue;
+      const isIn = cb.direction === 'in';
+      list.push({
+        id: cb.id,
+        date: cb.date || cb.createdAt || new Date().toISOString(),
+        type: isIn ? 'inflow' : 'outflow',
+        category: cb.title || cb.entryType,
+        description: cb.notes || cb.title,
+        entityName: cb.partyName || 'Party',
+        referenceId: cb.sourceEntityId || cb.entryNumber?.toString(),
+        paymentMethod: cb.paymentMethod || 'Cash',
+        amount: amt,
+        isPhysicalCash: cb.channel === 'cash_drawer',
+      });
+    }
+
     // 8. Master deduplication pass: eliminate duplicate transactions across checkouts and ledgers
     const uniqueList: CashJournalItem[] = [];
     const seenTxIds = new Set<string>();
@@ -894,7 +939,7 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
     }
 
     return uniqueList.sort((a, b) => parseToCalendarTimestamp(a.date) - parseToCalendarTimestamp(b.date));
-  }, [sales, customerLedger, customerReturns, vendorReturns, expenses, purchases, vendorLedger]);
+  }, [sales, customerLedger, customerReturns, vendorReturns, expenses, purchases, vendorLedger, refreshKey]);
 
   // Period Cash Flow & Cash in Hand Liquidity Metrics (Physical Drawer + Bank/Online Accounts)
   const cashMetrics = useMemo(() => {
@@ -2372,7 +2417,23 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setShowCashBookEntryModal(true)}
+                  className="px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl text-xs font-black flex items-center gap-1.5 shadow-md transition-all cursor-pointer"
+                >
+                  <Plus className="w-4 h-4 stroke-[3]" />
+                  <span>+ Record Cash Entry</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowDailyClosingModal(true)}
+                  className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-md transition-all cursor-pointer"
+                >
+                  <Scale className="w-4 h-4" />
+                  <span>Daily Cash Closing</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setShowCashJournalModal(true)}
@@ -3840,6 +3901,146 @@ export const IncomeStatementPage: React.FC<IncomeStatementPageProps> = ({
           </div>
         </div>
       )}
+
+      {/* Daily Cash Closing Modal */}
+      {showDailyClosingModal && (
+        <div className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center p-3 sm:p-6 bg-slate-950/70 backdrop-blur-xs">
+          <div 
+            className="relative bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-lg p-6 space-y-4 animate-in zoom-in-95"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-slate-900 text-white flex items-center justify-center font-black">
+                  <Scale className="w-5 h-5 text-emerald-400" />
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-slate-900">Daily Cash Closing & Drawer Count</h3>
+                  <p className="text-xs text-slate-500">Reconcile physical paper cash drawer against expected system sales</p>
+                </div>
+              </div>
+              <button 
+                type="button" 
+                onClick={() => setShowDailyClosingModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => {
+              e.preventDefault();
+              const expectedDrawer = cashMetrics.allTimeDrawerCash;
+              const counted = Number(physicalDrawerCount) || 0;
+              const variance = counted - expectedDrawer;
+              recordDailyClosingAndAdjust({
+                date: new Date().toISOString().split('T')[0],
+                openingDrawerBalance: cashMetrics.openingCashInHand,
+                drawerInflows: cashMetrics.totalPeriodOperatingInflows,
+                drawerOutflows: cashMetrics.totalPeriodOperatingOutflows,
+                expectedDrawerClosing: expectedDrawer,
+                physicalDrawerCount: counted,
+                variance,
+                variancePosted: false,
+                expectedBankClosing: cashMetrics.allTimeBankCash,
+                notes: closingNotes,
+                closedBy: 'Owner',
+              }, postVarianceAdjustment);
+              setShowDailyClosingModal(false);
+              setPhysicalDrawerCount('');
+              setClosingNotes('');
+              setRefreshKey(k => k + 1);
+            }} className="space-y-4 text-xs">
+              <div className="grid grid-cols-2 gap-3 bg-slate-50 p-3 rounded-2xl border border-slate-200">
+                <div>
+                  <span className="text-[10px] font-black uppercase text-slate-400 block">Expected Drawer Cash</span>
+                  <span className="text-base font-mono font-black text-slate-800">{formatPKR(cashMetrics.allTimeDrawerCash)}</span>
+                </div>
+                <div>
+                  <span className="text-[10px] font-black uppercase text-slate-400 block">Bank / Online Balance</span>
+                  <span className="text-base font-mono font-black text-blue-600">{formatPKR(cashMetrics.allTimeBankCash)}</span>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block font-black text-slate-700">Physical Drawer Cash Count (₨)</label>
+                <input
+                  type="number"
+                  required
+                  value={physicalDrawerCount}
+                  onChange={(e) => setPhysicalDrawerCount(e.target.value)}
+                  placeholder="Enter physical cash counted in drawer..."
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl font-mono font-bold text-slate-900 focus:outline-none focus:bg-white focus:border-emerald-500 text-sm"
+                />
+              </div>
+
+              {physicalDrawerCount !== '' && (
+                <div className={`p-3 rounded-xl border text-xs font-bold flex items-center justify-between ${
+                  Number(physicalDrawerCount) - cashMetrics.allTimeDrawerCash === 0
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : Number(physicalDrawerCount) - cashMetrics.allTimeDrawerCash > 0
+                    ? 'bg-blue-50 border-blue-200 text-blue-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                }`}>
+                  <span>Variance (Difference):</span>
+                  <span className="font-mono font-black text-sm">
+                    {formatPKR(Number(physicalDrawerCount) - cashMetrics.allTimeDrawerCash)}
+                    {Number(physicalDrawerCount) - cashMetrics.allTimeDrawerCash > 0 ? ' (Excess)' : Number(physicalDrawerCount) - cashMetrics.allTimeDrawerCash < 0 ? ' (Shortage)' : ' (Exact match)'}
+                  </span>
+                </div>
+              )}
+
+              <div className="flex items-center gap-2 pt-1">
+                <input
+                  type="checkbox"
+                  id="postVar"
+                  checked={postVarianceAdjustment}
+                  onChange={(e) => setPostVarianceAdjustment(e.target.checked)}
+                  className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                />
+                <label htmlFor="postVar" className="text-slate-700 font-medium cursor-pointer">
+                  Automatically post variance adjustment entry to Roznamcha
+                </label>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block font-black text-slate-700">Closing Notes / Remarks</label>
+                <textarea
+                  rows={2}
+                  value={closingNotes}
+                  onChange={(e) => setClosingNotes(e.target.value)}
+                  placeholder="Optional day-end notes e.g. handed over to manager..."
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-slate-800 focus:outline-none focus:bg-white focus:border-emerald-500 text-xs"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setShowDailyClosingModal(false)}
+                  className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 font-bold transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-black shadow-md transition-all cursor-pointer"
+                >
+                  Save & Lock Daily Closing
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <CashBookEntryModal
+        isOpen={showCashBookEntryModal}
+        onClose={() => setShowCashBookEntryModal(false)}
+        onSaveCashBookEntry={handleSaveCashBookEntry}
+        currentDrawerBalance={cashMetrics.allTimeDrawerCash}
+        currentBankBalance={cashMetrics.allTimeBankCash}
+      />
 
     </div>
   );

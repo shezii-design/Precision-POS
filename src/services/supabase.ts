@@ -236,7 +236,10 @@ import {
   SupabaseConfig, 
   Vendor, 
   VendorLedgerEntry,
-  VendorReturn
+  VendorReturn,
+  CashBookEntry,
+  DailyClosing,
+  SystemAuditLog
 } from '../types';
 
 let supabaseInstance: SupabaseClient | null = null;
@@ -5033,6 +5036,8 @@ export async function syncVendorsAndPurchasesToSupabase(
         opening_balance_date: v.openingBalanceDate || null,
         linked_customer_id: v.linkedCustomerId || null,
         linked_product_ids: v.linkedProductIds || [],
+        yearly_payback_target: v.yearlyPaybackTarget ?? null,
+        monthly_purchase_cap: v.monthlyPurchaseCap ?? null,
         notes: v.notes || null,
         created_at: v.createdAt || new Date().toISOString(),
         updated_at: v.updatedAt || new Date().toISOString(),
@@ -5196,7 +5201,7 @@ export async function syncDemandsToSupabase(
 export async function syncExpensesToSupabase(
   client: SupabaseClient,
   expenses: Expense[],
-  allowDeletions: boolean = true
+  allowDeletions: boolean = false
 ): Promise<{ success: boolean; count: number; error?: string }> {
   try {
     const rows = expenses.map(e => ({
@@ -5641,6 +5646,355 @@ export async function fetchPricingSettingsFromSupabase(
   }
 }
 
+export type VoidMetadataEntry = {
+  isVoided?: boolean;
+  voidedAt?: string;
+  voidedBy?: string;
+  voidReason?: string;
+  isReversal?: boolean;
+  reversesId?: string;
+  reversedById?: string;
+};
+
+export type VoidIndexMap = Record<string, Record<string, VoidMetadataEntry>>;
+
+export function buildVoidIndexFromBundle(bundle: FullSyncDataBundle): VoidIndexMap {
+  const index: VoidIndexMap = {};
+  const extract = (key: string, items?: any[]) => {
+    if (!items || items.length === 0) return;
+    const map: Record<string, VoidMetadataEntry> = {};
+    for (const item of items) {
+      if (item && item.id && (item.isVoided || item.isReversal || item.reversedById)) {
+        map[item.id] = {
+          ...(item.isVoided ? { isVoided: true } : {}),
+          ...(item.voidedAt ? { voidedAt: item.voidedAt } : {}),
+          ...(item.voidedBy ? { voidedBy: item.voidedBy } : {}),
+          ...(item.voidReason ? { voidReason: item.voidReason } : {}),
+          ...(item.isReversal ? { isReversal: true } : {}),
+          ...(item.reversesId ? { reversesId: item.reversesId } : {}),
+          ...(item.reversedById ? { reversedById: item.reversedById } : {}),
+        };
+      }
+    }
+    if (Object.keys(map).length > 0) {
+      index[key] = map;
+    }
+  };
+  extract('products', bundle.products);
+  extract('customers', bundle.customers);
+  extract('customerLedger', bundle.customerLedger);
+  extract('sales', bundle.sales);
+  extract('customerReturns', bundle.customerReturns);
+  extract('vendors', bundle.vendors);
+  extract('vendorLedger', bundle.vendorLedger);
+  extract('vendorReturns', bundle.vendorReturns);
+  extract('purchases', bundle.purchases);
+  extract('purchaseOrders', bundle.purchaseOrders);
+  extract('quotations', bundle.quotations);
+  extract('demands', bundle.demands);
+  extract('expenses', bundle.expenses);
+  return index;
+}
+
+export async function syncRoznamchaCloudState(
+  client: SupabaseClient,
+  payload: {
+    cashBookEntries?: CashBookEntry[];
+    dailyClosings?: DailyClosing[];
+    systemAuditLogs?: SystemAuditLog[];
+    voidIndex?: VoidIndexMap;
+    vendors?: Vendor[];
+  }
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const now = new Date().toISOString();
+    const settingRows: any[] = [];
+
+    if (payload.cashBookEntries) {
+      settingRows.push({
+        id: 'roznamcha_cash_book',
+        settings: { entries: payload.cashBookEntries },
+        updated_at: now,
+      });
+      await exactSyncRows(
+        client,
+        'cash_book_entries',
+        payload.cashBookEntries.map(e => ({
+          id: e.id,
+          entry_number: e.entryNumber,
+          date: e.date,
+          entry_type: e.entryType,
+          classification: e.classification,
+          affects_profit: Boolean(e.affectsProfit),
+          direction: e.direction,
+          amount: Number(e.amount) || 0,
+          channel: e.channel,
+          from_channel: e.fromChannel || null,
+          to_channel: e.toChannel || null,
+          payment_method: e.paymentMethod || null,
+          category: e.category || null,
+          party_name: e.partyName || null,
+          party_phone: e.partyPhone || null,
+          linked_loan_id: e.linkedLoanId || null,
+          title: e.title,
+          notes: e.notes || null,
+          reference_number: e.referenceNumber || null,
+          source_entity_type: e.sourceEntityType || null,
+          source_entity_id: e.sourceEntityId || null,
+          is_voided: Boolean(e.isVoided),
+          voided_at: e.voidedAt || null,
+          voided_by: e.voidedBy || null,
+          void_reason: e.voidReason || null,
+          is_reversal: Boolean(e.isReversal),
+          reverses_id: e.reversesId || null,
+          reversed_by_id: e.reversedById || null,
+          created_by: e.createdBy || null,
+          created_at: e.createdAt || now,
+          updated_at: e.updatedAt || now,
+        })),
+        'id'
+      );
+    }
+
+    if (payload.dailyClosings) {
+      settingRows.push({
+        id: 'roznamcha_daily_closings',
+        settings: { closings: payload.dailyClosings },
+        updated_at: now,
+      });
+      await exactSyncRows(
+        client,
+        'daily_closings',
+        payload.dailyClosings.map(c => ({
+          id: c.id,
+          closing_number: c.closingNumber,
+          date: c.date,
+          opening_drawer_balance: Number(c.openingDrawerBalance) || 0,
+          drawer_inflows: Number(c.drawerInflows) || 0,
+          drawer_outflows: Number(c.drawerOutflows) || 0,
+          expected_drawer_closing: Number(c.expectedDrawerClosing) || 0,
+          physical_drawer_count: Number(c.physicalDrawerCount) || 0,
+          variance: Number(c.variance) || 0,
+          denominations: c.denominations || null,
+          expected_bank_closing: Number(c.expectedBankClosing) || 0,
+          actual_bank_balance: c.actualBankBalance ?? null,
+          variance_posted: Boolean(c.variancePosted),
+          variance_cash_book_entry_id: c.varianceCashBookEntryId || null,
+          closed_by: c.closedBy || null,
+          notes: c.notes || null,
+          is_voided: Boolean(c.isVoided),
+          voided_at: c.voidedAt || null,
+          voided_by: c.voidedBy || null,
+          void_reason: c.voidReason || null,
+          created_at: c.createdAt || now,
+          updated_at: c.updatedAt || now,
+        })),
+        'id'
+      );
+    }
+
+    if (payload.systemAuditLogs) {
+      settingRows.push({
+        id: 'roznamcha_audit_logs',
+        settings: { logs: payload.systemAuditLogs.slice(0, 1500) },
+        updated_at: now,
+      });
+      await exactSyncRows(
+        client,
+        'system_audit_logs',
+        payload.systemAuditLogs.slice(0, 1500).map(a => ({
+          id: a.id,
+          timestamp: a.timestamp,
+          action: a.action,
+          entity_type: a.entityType,
+          entity_id: a.entityId,
+          reference_number: a.referenceNumber || null,
+          party_name: a.partyName || null,
+          amount: a.amount ?? null,
+          cash_impact: a.cashImpact ?? null,
+          drawer_impact: a.drawerImpact ?? null,
+          bank_impact: a.bankImpact ?? null,
+          reason: a.reason || null,
+          reversal_id: a.reversalId || null,
+          performed_by: a.performedBy || null,
+          summary: a.summary,
+        })),
+        'id'
+      );
+    }
+
+    if (payload.voidIndex) {
+      settingRows.push({
+        id: 'roznamcha_void_index',
+        settings: payload.voidIndex,
+        updated_at: now,
+      });
+    }
+
+    if (payload.vendors) {
+      const targetMap: Record<string, { yearlyPaybackTarget?: number; monthlyPurchaseCap?: number }> = {};
+      for (const v of payload.vendors) {
+        if ((v.yearlyPaybackTarget && v.yearlyPaybackTarget > 0) || (v.monthlyPurchaseCap && v.monthlyPurchaseCap > 0)) {
+          targetMap[v.id] = {
+            ...(v.yearlyPaybackTarget ? { yearlyPaybackTarget: v.yearlyPaybackTarget } : {}),
+            ...(v.monthlyPurchaseCap ? { monthlyPurchaseCap: v.monthlyPurchaseCap } : {}),
+          };
+        }
+      }
+      settingRows.push({
+        id: 'roznamcha_vendor_targets',
+        settings: targetMap,
+        updated_at: now,
+      });
+    }
+
+    if (settingRows.length > 0) {
+      const { error } = await client.from('pricing_settings').upsert(settingRows, { onConflict: 'id' });
+      if (error) return { success: false, error: error.message };
+    }
+
+    return { success: true };
+  } catch (err: unknown) {
+    return { success: false, error: getErrorMessage(err) };
+  }
+}
+
+export async function fetchRoznamchaCloudState(client: SupabaseClient): Promise<{
+  cashBookEntries: CashBookEntry[];
+  dailyClosings: DailyClosing[];
+  systemAuditLogs: SystemAuditLog[];
+  voidIndex: VoidIndexMap;
+  vendorTargets: Record<string, { yearlyPaybackTarget?: number; monthlyPurchaseCap?: number }>;
+}> {
+  let cashBookEntries: CashBookEntry[] = [];
+  let dailyClosings: DailyClosing[] = [];
+  let systemAuditLogs: SystemAuditLog[] = [];
+  let voidIndex: VoidIndexMap = {};
+  let vendorTargets: Record<string, { yearlyPaybackTarget?: number; monthlyPurchaseCap?: number }> = {};
+
+  try {
+    const [cbTableRes, dcTableRes, alTableRes, settingsRes] = await Promise.all([
+      fetchAllRows(client, 'cash_book_entries'),
+      fetchAllRows(client, 'daily_closings'),
+      fetchAllRows(client, 'system_audit_logs'),
+      client
+        .from('pricing_settings')
+        .select('id, settings')
+        .in('id', ['roznamcha_cash_book', 'roznamcha_daily_closings', 'roznamcha_audit_logs', 'roznamcha_void_index', 'roznamcha_vendor_targets']),
+    ]);
+
+    const settingsMap = new Map<string, any>();
+    for (const row of settingsRes.data || []) {
+      settingsMap.set(row.id, row.settings);
+    }
+
+    const cbBackup: CashBookEntry[] = Array.isArray(settingsMap.get('roznamcha_cash_book')?.entries)
+      ? settingsMap.get('roznamcha_cash_book').entries
+      : [];
+    const cbTable: CashBookEntry[] = (cbTableRes.data || []).map((r: any) => ({
+      id: r.id,
+      entryNumber: r.entry_number || r.id,
+      date: r.date,
+      entryType: r.entry_type,
+      classification: r.classification,
+      affectsProfit: Boolean(r.affects_profit),
+      direction: r.direction,
+      amount: Number(r.amount) || 0,
+      channel: r.channel || 'cash_drawer',
+      fromChannel: r.from_channel || undefined,
+      toChannel: r.to_channel || undefined,
+      paymentMethod: r.payment_method || undefined,
+      category: r.category || undefined,
+      partyName: r.party_name || undefined,
+      partyPhone: r.party_phone || undefined,
+      linkedLoanId: r.linked_loan_id || undefined,
+      title: r.title || '',
+      notes: r.notes || undefined,
+      referenceNumber: r.reference_number || undefined,
+      sourceEntityType: r.source_entity_type || undefined,
+      sourceEntityId: r.source_entity_id || undefined,
+      isVoided: Boolean(r.is_voided),
+      voidedAt: r.voided_at || undefined,
+      voidedBy: r.voided_by || undefined,
+      voidReason: r.void_reason || undefined,
+      isReversal: Boolean(r.is_reversal),
+      reversesId: r.reverses_id || undefined,
+      reversedById: r.reversed_by_id || undefined,
+      createdBy: r.created_by || undefined,
+      createdAt: r.created_at || r.date,
+      updatedAt: r.updated_at || undefined,
+    }));
+    const cbMergedMap = new Map<string, CashBookEntry>();
+    cbBackup.forEach(item => { if (item?.id) cbMergedMap.set(item.id, item); });
+    cbTable.forEach(item => { if (item?.id) cbMergedMap.set(item.id, item); });
+    cashBookEntries = Array.from(cbMergedMap.values());
+
+    const dcBackup: DailyClosing[] = Array.isArray(settingsMap.get('roznamcha_daily_closings')?.closings)
+      ? settingsMap.get('roznamcha_daily_closings').closings
+      : [];
+    const dcTable: DailyClosing[] = (dcTableRes.data || []).map((r: any) => ({
+      id: r.id,
+      closingNumber: r.closing_number || r.id,
+      date: r.date,
+      openingDrawerBalance: Number(r.opening_drawer_balance) || 0,
+      drawerInflows: Number(r.drawer_inflows) || 0,
+      drawerOutflows: Number(r.drawer_outflows) || 0,
+      expectedDrawerClosing: Number(r.expected_drawer_closing) || 0,
+      physicalDrawerCount: Number(r.physical_drawer_count) || 0,
+      variance: Number(r.variance) || 0,
+      denominations: r.denominations || undefined,
+      expectedBankClosing: Number(r.expected_bank_closing) || 0,
+      actualBankBalance: r.actual_bank_balance !== null && r.actual_bank_balance !== undefined ? Number(r.actual_bank_balance) : undefined,
+      variancePosted: Boolean(r.variance_posted),
+      varianceCashBookEntryId: r.variance_cash_book_entry_id || undefined,
+      closedBy: r.closed_by || undefined,
+      notes: r.notes || undefined,
+      isVoided: Boolean(r.is_voided),
+      voidedAt: r.voided_at || undefined,
+      voidedBy: r.voided_by || undefined,
+      voidReason: r.void_reason || undefined,
+      createdAt: r.created_at || r.date,
+      updatedAt: r.updated_at || undefined,
+    }));
+    const dcMergedMap = new Map<string, DailyClosing>();
+    dcBackup.forEach(item => { if (item?.id) dcMergedMap.set(item.id, item); });
+    dcTable.forEach(item => { if (item?.id) dcMergedMap.set(item.id, item); });
+    dailyClosings = Array.from(dcMergedMap.values());
+
+    const alBackup: SystemAuditLog[] = Array.isArray(settingsMap.get('roznamcha_audit_logs')?.logs)
+      ? settingsMap.get('roznamcha_audit_logs').logs
+      : [];
+    const alTable: SystemAuditLog[] = (alTableRes.data || []).map((r: any) => ({
+      id: r.id,
+      timestamp: r.timestamp,
+      action: r.action,
+      entityType: r.entity_type,
+      entityId: r.entity_id,
+      referenceNumber: r.reference_number || undefined,
+      partyName: r.party_name || undefined,
+      amount: r.amount !== null && r.amount !== undefined ? Number(r.amount) : undefined,
+      cashImpact: r.cash_impact !== null && r.cash_impact !== undefined ? Number(r.cash_impact) : undefined,
+      drawerImpact: r.drawer_impact !== null && r.drawer_impact !== undefined ? Number(r.drawer_impact) : undefined,
+      bankImpact: r.bank_impact !== null && r.bank_impact !== undefined ? Number(r.bank_impact) : undefined,
+      reason: r.reason || undefined,
+      reversalId: r.reversal_id || undefined,
+      performedBy: r.performed_by || undefined,
+      summary: r.summary || '',
+    }));
+    const alMergedMap = new Map<string, SystemAuditLog>();
+    alBackup.forEach(item => { if (item?.id) alMergedMap.set(item.id, item); });
+    alTable.forEach(item => { if (item?.id) alMergedMap.set(item.id, item); });
+    systemAuditLogs = Array.from(alMergedMap.values()).sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+    voidIndex = (settingsMap.get('roznamcha_void_index') as VoidIndexMap) || {};
+    vendorTargets = (settingsMap.get('roznamcha_vendor_targets') as Record<string, any>) || {};
+  } catch (err) {
+    console.warn('Could not fetch Roznamcha cloud state:', err);
+  }
+
+  return { cashBookEntries, dailyClosings, systemAuditLogs, voidIndex, vendorTargets };
+}
+
 export async function syncStockLogsToSupabase(
   client: SupabaseClient,
   logs: StockLog[]
@@ -6052,6 +6406,9 @@ export async function fetchAllFromSupabase(client: SupabaseClient): Promise<{
     registeredDevices: RegisteredDevice[];
     stockLogs: StockLog[];
     pricingSettings?: GlobalPricingSettings;
+    cashBookEntries?: CashBookEntry[];
+    dailyClosings?: DailyClosing[];
+    systemAuditLogs?: SystemAuditLog[];
   };
   error?: string;
 }> {
@@ -6065,7 +6422,8 @@ export async function fetchAllFromSupabase(client: SupabaseClient): Promise<{
           products: [], brands: [], types: [], locations: [], customers: [], customerLedger: [], 
           sales: [], customerReturns: [], vendors: [], vendorLedger: [], vendorReturns: [], 
           purchases: [], purchaseOrders: [], quotations: [], demands: [], expenses: [], 
-          employees: [], registeredDevices: [], stockLogs: [] 
+          employees: [], registeredDevices: [], stockLogs: [],
+          cashBookEntries: [], dailyClosings: [], systemAuditLogs: []
         } 
       };
     }
@@ -6084,6 +6442,7 @@ export async function fetchAllFromSupabase(client: SupabaseClient): Promise<{
       staffRes,
       stockLogRes,
       pricingRes,
+      roznamchaCloud,
     ] = await Promise.all([
       fetchProductsFromSupabase(client),
       fetchMasterDataFromSupabase(client),
@@ -6099,59 +6458,86 @@ export async function fetchAllFromSupabase(client: SupabaseClient): Promise<{
       fetchStaffAndDevicesFromSupabase(client),
       fetchStockLogsFromSupabase(client),
       fetchPricingSettingsFromSupabase(client),
+      fetchRoznamchaCloudState(client),
     ]);
+
+    const applyVoidIndex = <T extends { id: string }>(arr: T[], key: string): T[] => {
+      const map = roznamchaCloud.voidIndex?.[key];
+      if (!map) return arr;
+      return arr.map(item => (map[item.id] ? { ...item, ...map[item.id] } : item));
+    };
 
     // Hydrate openingBalanceDate (and canonical openingBalance) from ledger opening_balance entries
     // in case the DB schema does not yet have opening_balance_date columns.
-    const hydratedCustomers = custRes.customers.map(c => {
-      const cOpen = custRes.ledger.find(e => e.type === 'opening_balance' && e.id === `CLE-OPEN-${c.id}`)
-        || custRes.ledger.find(e => e.type === 'opening_balance' && e.customerId === c.id);
-      if (!cOpen) return c;
-      const openNet = (Number(cOpen.debit) || (Number(cOpen.amount) > 0 ? Number(cOpen.amount) : 0))
-        - (Number(cOpen.credit) || (Number(cOpen.amount) < 0 ? Math.abs(Number(cOpen.amount)) : 0));
-      return {
-        ...c,
-        openingBalance: cOpen.id?.startsWith('CLE-OPEN-') ? openNet : c.openingBalance,
-        openingBalanceDate: c.openingBalanceDate || cOpen.date || undefined,
-      };
-    });
+    const hydratedCustomers = applyVoidIndex(
+      custRes.customers.map(c => {
+        const cOpen = custRes.ledger.find(e => e.type === 'opening_balance' && e.id === `CLE-OPEN-${c.id}`)
+          || custRes.ledger.find(e => e.type === 'opening_balance' && e.customerId === c.id);
+        if (!cOpen) return c;
+        const openNet = (Number(cOpen.debit) || (Number(cOpen.amount) > 0 ? Number(cOpen.amount) : 0))
+          - (Number(cOpen.credit) || (Number(cOpen.amount) < 0 ? Math.abs(Number(cOpen.amount)) : 0));
+        return {
+          ...c,
+          openingBalance: cOpen.id?.startsWith('CLE-OPEN-') ? openNet : c.openingBalance,
+          openingBalanceDate: c.openingBalanceDate || cOpen.date || undefined,
+        };
+      }),
+      'customers'
+    );
 
-    const hydratedVendors = vendRes.vendors.map(v => {
-      const vOpen = vendLedgerRes.ledger.find(e => e.type === 'opening_balance' && e.id === `VLE-OPEN-${v.id}`)
-        || vendLedgerRes.ledger.find(e => e.type === 'opening_balance' && e.vendorId === v.id);
-      if (!vOpen) return v;
-      const openNet = (Number(vOpen.credit) || (Number(vOpen.amount) > 0 ? Number(vOpen.amount) : 0))
-        - (Number(vOpen.debit) || (Number(vOpen.amount) < 0 ? Math.abs(Number(vOpen.amount)) : 0));
-      return {
-        ...v,
-        openingBalance: vOpen.id?.startsWith('VLE-OPEN-') ? openNet : v.openingBalance,
-        openingBalanceDate: v.openingBalanceDate || vOpen.date || undefined,
-      };
-    });
+    const hydratedVendors = applyVoidIndex(
+      vendRes.vendors.map(v => {
+        const vOpen = vendLedgerRes.ledger.find(e => e.type === 'opening_balance' && e.id === `VLE-OPEN-${v.id}`)
+          || vendLedgerRes.ledger.find(e => e.type === 'opening_balance' && e.vendorId === v.id);
+        const vTarget = roznamchaCloud.vendorTargets?.[v.id];
+        let nextV = v;
+        if (vOpen) {
+          const openNet = (Number(vOpen.credit) || (Number(vOpen.amount) > 0 ? Number(vOpen.amount) : 0))
+            - (Number(vOpen.debit) || (Number(vOpen.amount) < 0 ? Math.abs(Number(vOpen.amount)) : 0));
+          nextV = {
+            ...nextV,
+            openingBalance: vOpen.id?.startsWith('VLE-OPEN-') ? openNet : v.openingBalance,
+            openingBalanceDate: v.openingBalanceDate || vOpen.date || undefined,
+          };
+        }
+        if (vTarget) {
+          nextV = {
+            ...nextV,
+            yearlyPaybackTarget: nextV.yearlyPaybackTarget ?? vTarget.yearlyPaybackTarget,
+            monthlyPurchaseCap: nextV.monthlyPurchaseCap ?? vTarget.monthlyPurchaseCap,
+          };
+        }
+        return nextV;
+      }),
+      'vendors'
+    );
 
     return {
       success: true,
       data: {
-        products: prodRes.products,
+        products: applyVoidIndex(prodRes.products, 'products'),
         brands: masterRes.brands,
         types: masterRes.types,
         locations: masterRes.locations,
         customers: hydratedCustomers,
-        customerLedger: custRes.ledger,
-        sales: salesRes.sales,
-        customerReturns: custRetRes.returns,
+        customerLedger: applyVoidIndex(custRes.ledger, 'customerLedger'),
+        sales: applyVoidIndex(salesRes.sales, 'sales'),
+        customerReturns: applyVoidIndex(custRetRes.returns, 'customerReturns'),
         vendors: hydratedVendors,
-        vendorLedger: vendLedgerRes.ledger,
-        vendorReturns: vendRetRes.returns,
-        purchases: vendRes.purchases,
-        purchaseOrders: vendRes.purchaseOrders,
-        quotations: quoteRes.quotations,
-        demands: demRes.demands,
-        expenses: expRes.expenses,
+        vendorLedger: applyVoidIndex(vendLedgerRes.ledger, 'vendorLedger'),
+        vendorReturns: applyVoidIndex(vendRetRes.returns, 'vendorReturns'),
+        purchases: applyVoidIndex(vendRes.purchases, 'purchases'),
+        purchaseOrders: applyVoidIndex(vendRes.purchaseOrders, 'purchaseOrders'),
+        quotations: applyVoidIndex(quoteRes.quotations, 'quotations'),
+        demands: applyVoidIndex(demRes.demands, 'demands'),
+        expenses: applyVoidIndex(expRes.expenses, 'expenses'),
         employees: staffRes.employees,
         registeredDevices: staffRes.devices,
         stockLogs: stockLogRes.logs,
         pricingSettings: pricingRes.settings,
+        cashBookEntries: roznamchaCloud.cashBookEntries,
+        dailyClosings: roznamchaCloud.dailyClosings,
+        systemAuditLogs: roznamchaCloud.systemAuditLogs,
       }
     };
   } catch (err: unknown) {
@@ -6181,6 +6567,9 @@ export interface FullSyncDataBundle {
   registeredDevices?: RegisteredDevice[];
   stockLogs?: StockLog[];
   pricingSettings?: GlobalPricingSettings;
+  cashBookEntries?: CashBookEntry[];
+  dailyClosings?: DailyClosing[];
+  systemAuditLogs?: SystemAuditLog[];
 }
 
 export interface FullSyncResult {
@@ -6230,7 +6619,10 @@ export async function wipeAllSupabaseData(client: SupabaseClient): Promise<boole
     'vendors',
     'inventory_brands',
     'inventory_types',
-    'inventory_locations'
+    'inventory_locations',
+    'cash_book_entries',
+    'daily_closings',
+    'system_audit_logs'
   ];
 
   try {
@@ -6240,6 +6632,12 @@ export async function wipeAllSupabaseData(client: SupabaseClient): Promise<boole
         console.error(`Failed to wipe table ${table}:`, error);
       }
     }
+    try {
+      await client
+        .from('pricing_settings')
+        .delete()
+        .in('id', ['roznamcha_cash_book', 'roznamcha_daily_closings', 'roznamcha_audit_logs', 'roznamcha_void_index', 'roznamcha_vendor_targets']);
+    } catch {}
     return true;
   } catch (err) {
     console.error('Wipe data failed:', err);
@@ -6436,6 +6834,23 @@ export async function syncAllModulesToSupabase(
     } catch (e: any) {
       errors.push(`Pricing Settings: ${e.message}`);
     }
+  }
+
+  // 13. Roznamcha Cash Book, Daily Closings, Void Index & System Audit Logs
+  try {
+    const voidIndex = buildVoidIndexFromBundle(bundle);
+    const rozRes = await syncRoznamchaCloudState(client, {
+      cashBookEntries: bundle.cashBookEntries,
+      dailyClosings: bundle.dailyClosings,
+      systemAuditLogs: bundle.systemAuditLogs,
+      voidIndex,
+      vendors: bundle.vendors,
+    });
+    if (!rozRes.success && rozRes.error) {
+      errors.push(`Roznamcha Sync: ${rozRes.error}`);
+    }
+  } catch (e: any) {
+    errors.push(`Roznamcha Sync: ${e.message}`);
   }
 
   return {
@@ -10362,6 +10777,104 @@ DROP POLICY IF EXISTS "Operational access employee_accounts" ON employee_account
 CREATE POLICY "Operational access employee_accounts" ON employee_accounts FOR ALL TO authenticated USING (true) WITH CHECK (true);
 CREATE POLICY "POS Terminal access employee_accounts" ON employee_accounts FOR ALL TO anon USING (true) WITH CHECK (true);
 GRANT ALL ON employee_accounts TO anon, authenticated, service_role;
+
+-- Roznamcha Cash Book Entries
+CREATE TABLE IF NOT EXISTS cash_book_entries (
+  id TEXT PRIMARY KEY,
+  entry_number TEXT,
+  date TEXT NOT NULL,
+  entry_type TEXT NOT NULL,
+  classification TEXT NOT NULL,
+  affects_profit BOOLEAN DEFAULT FALSE,
+  direction TEXT NOT NULL,
+  amount NUMERIC NOT NULL DEFAULT 0,
+  channel TEXT DEFAULT 'cash_drawer',
+  from_channel TEXT,
+  to_channel TEXT,
+  payment_method TEXT,
+  category TEXT,
+  party_name TEXT,
+  party_phone TEXT,
+  linked_loan_id TEXT,
+  title TEXT NOT NULL,
+  notes TEXT,
+  reference_number TEXT,
+  source_entity_type TEXT,
+  source_entity_id TEXT,
+  is_voided BOOLEAN DEFAULT FALSE,
+  voided_at TEXT,
+  voided_by TEXT,
+  void_reason TEXT,
+  is_reversal BOOLEAN DEFAULT FALSE,
+  reverses_id TEXT,
+  reversed_by_id TEXT,
+  created_by TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+ALTER TABLE cash_book_entries ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Public access cash_book_entries" ON cash_book_entries;
+CREATE POLICY "Public access cash_book_entries" ON cash_book_entries FOR ALL TO public USING (true) WITH CHECK (true);
+GRANT ALL ON cash_book_entries TO anon, authenticated, service_role;
+
+-- Roznamcha Daily Closings
+CREATE TABLE IF NOT EXISTS daily_closings (
+  id TEXT PRIMARY KEY,
+  closing_number TEXT,
+  date TEXT NOT NULL,
+  opening_drawer_balance NUMERIC DEFAULT 0,
+  drawer_inflows NUMERIC DEFAULT 0,
+  drawer_outflows NUMERIC DEFAULT 0,
+  expected_drawer_closing NUMERIC DEFAULT 0,
+  physical_drawer_count NUMERIC DEFAULT 0,
+  variance NUMERIC DEFAULT 0,
+  denominations JSONB,
+  expected_bank_closing NUMERIC DEFAULT 0,
+  actual_bank_balance NUMERIC,
+  variance_posted BOOLEAN DEFAULT FALSE,
+  variance_cash_book_entry_id TEXT,
+  closed_by TEXT,
+  notes TEXT,
+  is_voided BOOLEAN DEFAULT FALSE,
+  voided_at TEXT,
+  voided_by TEXT,
+  void_reason TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+ALTER TABLE daily_closings ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Public access daily_closings" ON daily_closings;
+CREATE POLICY "Public access daily_closings" ON daily_closings FOR ALL TO public USING (true) WITH CHECK (true);
+GRANT ALL ON daily_closings TO anon, authenticated, service_role;
+
+-- System Void & Financial Audit Logs
+CREATE TABLE IF NOT EXISTS system_audit_logs (
+  id TEXT PRIMARY KEY,
+  timestamp TEXT NOT NULL,
+  action TEXT NOT NULL,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  reference_number TEXT,
+  party_name TEXT,
+  amount NUMERIC,
+  cash_impact NUMERIC,
+  drawer_impact NUMERIC,
+  bank_impact NUMERIC,
+  reason TEXT,
+  reversal_id TEXT,
+  performed_by TEXT,
+  summary TEXT NOT NULL
+);
+ALTER TABLE system_audit_logs ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Public access system_audit_logs" ON system_audit_logs;
+CREATE POLICY "Public access system_audit_logs" ON system_audit_logs FOR ALL TO public USING (true) WITH CHECK (true);
+GRANT ALL ON system_audit_logs TO anon, authenticated, service_role;
+
+-- Add supplier target/cap columns to vendors safely
+DO $$ BEGIN
+  BEGIN ALTER TABLE vendors ADD COLUMN yearly_payback_target NUMERIC; EXCEPTION WHEN duplicate_column THEN null; END;
+  BEGIN ALTER TABLE vendors ADD COLUMN monthly_purchase_cap NUMERIC; EXCEPTION WHEN duplicate_column THEN null; END;
+END $$;
 
 NOTIFY pgrst, 'reload schema';
 `;

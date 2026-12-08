@@ -77,6 +77,10 @@ export interface Product {
   vendorId?: string; // Linked primary supplier/vendor
   vendorName?: string;
   notes?: string;
+  isVoided?: boolean;
+  voidedAt?: string;
+  voidedBy?: string;
+  voidReason?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -245,6 +249,8 @@ export interface GlobalPricingSettings {
   shopPhone?: string;
   shopAddress?: string;
   shopEmail?: string;
+  yearlySupplierPaybackTarget?: number; // Annual PKR target to pay suppliers
+  monthlyPurchaseCap?: number; // Monthly PKR budget cap on new purchases
 }
 
 export type AppWorkspaceView = 
@@ -273,6 +279,7 @@ export type StockMovementType =
   | 'initial_count' 
   | 'damage' 
   | 'delete_rollback'
+  | 'void_reversal'
   | 'other';
 
 export interface StockLog {
@@ -360,6 +367,10 @@ export interface Customer {
   totalPurchases?: number;
   machines?: CompanyMachine[]; // List of company's machines & demand items
   linkedVendorId?: string; // Links to Vendor.id if this customer is also a supplier
+  isVoided?: boolean;
+  voidedAt?: string;
+  voidedBy?: string;
+  voidReason?: string;
   createdAt: string;
   updatedAt?: string;
 }
@@ -382,6 +393,13 @@ export interface CustomerLedgerEntry {
   paymentMethod?: 'Cash' | 'Bank Transfer' | 'Cheque' | 'Online / Raast' | 'Other';
   receiptNumber?: string;
   notes?: string;
+  isVoided?: boolean;
+  voidedAt?: string;
+  voidedBy?: string;
+  voidReason?: string;
+  isReversal?: boolean;
+  reversesId?: string;
+  reversedById?: string;
   createdAt: string;
   updatedAt?: string;
 }
@@ -496,6 +514,13 @@ export interface Sale {
   returnsList?: SaleReturnSummary[]; // Summary list of linked returns/credit notes
   netAmountReceived?: number; // Net cash retained after cash refunds
   totalCashRefunded?: number; // Total cash/bank refunded on returns for this invoice
+  isVoided?: boolean;
+  voidedAt?: string;
+  voidedBy?: string;
+  voidReason?: string;
+  isReversal?: boolean;
+  reversesId?: string;
+  reversedById?: string;
   createdAt: string;
   updatedAt?: string;
 }
@@ -544,7 +569,16 @@ export interface Vendor {
   totalPurchases?: number; // All-time total gross purchases from vendor (in PKR)
   linkedProductIds: string[]; // IDs of products sourced / linked to this vendor
   linkedCustomerId?: string; // Links to Customer.id if this supplier is also a customer
+  yearlyPaybackTarget?: number; // Optional per-vendor annual PKR payback target
+  monthlyPurchaseCap?: number; // Optional per-vendor monthly PKR purchase budget cap
+  isVoided?: boolean;
+  voidedAt?: string;
+  voidedBy?: string;
+  voidReason?: string;
   notes?: string;
+  isReversal?: boolean;
+  reversesId?: string;
+  reversedById?: string;
   createdAt: string;
   updatedAt?: string;
 }
@@ -567,6 +601,13 @@ export interface VendorLedgerEntry {
   paymentMethod?: 'Cash' | 'Bank Transfer' | 'Cheque' | 'Online / Raast' | 'Other';
   receiptNumber?: string;
   notes?: string;
+  isVoided?: boolean;
+  voidedAt?: string;
+  voidedBy?: string;
+  voidReason?: string;
+  isReversal?: boolean;
+  reversesId?: string;
+  reversedById?: string;
   createdAt: string;
   updatedAt?: string;
 }
@@ -627,6 +668,13 @@ export interface Purchase {
   netBalanceDue?: number; // Adjusted balance due we owe vendor
   returnedItemsCount?: number; // Total units returned to supplier
   returnsList?: PurchaseReturnSummary[]; // Summary list of linked vendor debit returns
+  isVoided?: boolean;
+  voidedAt?: string;
+  voidedBy?: string;
+  voidReason?: string;
+  isReversal?: boolean;
+  reversesId?: string;
+  reversedById?: string;
   createdAt: string;
   updatedAt?: string;
 }
@@ -709,6 +757,13 @@ export interface CustomerReturn {
   refundMethod: CustomerRefundMethod; // 'khata_credit' | 'cash_refund' | 'bank_refund' | 'exchange'
   refundStatus: 'completed' | 'pending' | 'partially_refunded';
   notes?: string;
+  isVoided?: boolean;
+  voidedAt?: string;
+  voidedBy?: string;
+  voidReason?: string;
+  isReversal?: boolean;
+  reversesId?: string;
+  reversedById?: string;
   createdAt: string;
   updatedAt?: string;
 }
@@ -754,6 +809,13 @@ export interface VendorReturn {
   settlementMethod: VendorReturnSettlement; // 'debit_note' | 'cash_refund' | 'bank_refund' | 'replacement_pending'
   settlementStatus: 'completed' | 'pending' | 'replacement_received';
   notes?: string;
+  isVoided?: boolean;
+  voidedAt?: string;
+  voidedBy?: string;
+  voidReason?: string;
+  isReversal?: boolean;
+  reversesId?: string;
+  reversedById?: string;
   createdAt: string;
   updatedAt?: string;
 }
@@ -823,6 +885,10 @@ export interface Quotation {
   notes?: string;
   convertedSaleId?: string; // Links to Sale.id when converted into an official sale invoice
   convertedAt?: string; // ISO date string when converted
+  isVoided?: boolean;
+  voidedAt?: string;
+  voidedBy?: string;
+  voidReason?: string;
   createdAt: string;
   updatedAt?: string;
 }
@@ -896,6 +962,13 @@ export interface PurchaseOrder {
   isPendingBill?: boolean; // Convenience flag when status is 'pending_bill'
   vendorLedgerEntryId?: string; // ID of posted vendor ledger entry
   notes?: string;
+  isVoided?: boolean;
+  voidedAt?: string;
+  voidedBy?: string;
+  voidReason?: string;
+  isReversal?: boolean;
+  reversesId?: string;
+  reversedById?: string;
   createdAt: string;
   updatedAt?: string;
 }
@@ -940,7 +1013,10 @@ export interface Demand {
   
   fulfilledSaleId?: string; // Linked Sale Invoice ID when fulfilled (e.g. "INV-1025")
   fulfilledAt?: string; // ISO date string when marked fulfilled
-  
+  isVoided?: boolean;
+  voidedAt?: string;
+  voidedBy?: string;
+  voidReason?: string;
   createdAt: string; // ISO date string
   updatedAt?: string; // ISO date string
 }
@@ -982,6 +1058,13 @@ export interface Expense {
   paidTo?: string; // Beneficiary / Payee name
   receiptNumber?: string;
   notes?: string;
+  isVoided?: boolean;
+  voidedAt?: string;
+  voidedBy?: string;
+  voidReason?: string;
+  isReversal?: boolean;
+  reversesId?: string;
+  reversedById?: string;
   createdAt: string;
   updatedAt?: string;
 }
@@ -1070,12 +1153,12 @@ export interface IncomeStatementData {
 // ----------------------------------------------------------------------------
 
 export type InventoryVelocityTier = 
-  | 'fast'         // 🔥 High turnover, selling fast, frequent invoices
-  | 'moderate'     // ⚡ Healthy, steady regular sales
-  | 'slow'         // 🐢 Low sales frequency, excessive days of stock coverage
-  | 'dead'         // 💀 No sales in last 60/90+ days while holding stock (tied-up capital)
-  | 'new_unsold'   // 🆕 New stock (<30 days in system, 0 sales yet)
-  | 'out_of_stock';// ⚠️ 0 stock (if historically fast, high stockout risk)
+  | 'fast'         // 🔥 Last sale within 30 days, and at least 3 sales in the last 90 days
+  | 'moderate'     // ⚡ Steady Moving: Sold in the last 90 days, doesn't meet the fast rule
+  | 'slow'         // 🐢 Slow Moving: Last sale 91–180 days ago
+  | 'dead'         // 💀 Dead: No sale in 180+ days, or never sold since stocked
+  | 'new_unsold'   // Legacy alias (unused)
+  | 'out_of_stock';// Legacy alias (unused)
 
 export interface ProductVelocityMetrics {
   productId: string;
@@ -1093,6 +1176,7 @@ export interface ProductVelocityMetrics {
   // Historical & recent sales performance
   totalUnitsSold: number;
   totalSalesCount: number; // distinct invoices
+  salesCountLast90Days: number; // distinct invoices in last 90 days
   totalRevenue: number; // in PKR
   unitsLast30Days: number;
   revenueLast30Days: number;
@@ -1112,7 +1196,7 @@ export interface ProductVelocityMetrics {
   tierLabel: string;
   tierBadgeColor: string;
   recommendation: string;
-  isStockoutRisk: boolean; // fast seller with <= 14 days of cover
+  isStockoutRisk: boolean; // fast seller with <= 14 days of cover or 0 stock
   isOverstocked: boolean; // holding > 120 days of cover
 }
 
@@ -1132,3 +1216,320 @@ export interface InventoryVelocitySummary {
   fastMoversUnits30d: number;
   stockoutRiskCount: number; // fast movers with <= 14 days of cover
 }
+
+// ----------------------------------------------------------------------------
+// ROZNAMCHA (DAILY CASH BOOK), DAILY CLOSING & AUDIT LOG TYPES
+// ----------------------------------------------------------------------------
+
+export type CashChannel = 'cash_drawer' | 'bank';
+
+export type RoznamchaClassification =
+  | 'business'
+  | 'personal'
+  | 'owner'
+  | 'owner_equity'
+  | 'loan'
+  | 'transfer'
+  | 'closing_adjustment'
+  | 'void_reversal';
+
+export type CashBookEntryType =
+  | 'manual_inflow'
+  | 'manual_outflow'
+  | 'owner_withdrawal'
+  | 'owner_capital'
+  | 'loan_given'                 // Qarz Diya (cash/bank outflow creating receivable)
+  | 'loan_given_repayment'       // Qarz Wapis Mila (inflow settling Qarz Diya)
+  | 'loan_taken'                 // Qarz Liya (cash/bank inflow creating payable)
+  | 'loan_taken_repayment'       // Qarz Wapis Kiya (outflow settling Qarz Liya)
+  | 'contra_transfer'            // Cash Drawer <-> Bank Account (total cash neutral)
+  | 'transfer_drawer_to_bank'    // Explicit Cash Drawer -> Bank contra
+  | 'transfer_bank_to_drawer'    // Explicit Bank -> Cash Drawer contra
+  | 'cash_adjustment'            // Day-end closing over/short reconciliation
+  | 'closing_variance_adjustment'// Alias for Day-end closing reconciliation
+  | 'void_reversal';             // Automated cash reversal when a cash transaction is voided
+
+export interface VoidableFields {
+  isVoided?: boolean;
+  voidedAt?: string;
+  voidedBy?: string;
+  voidReason?: string;
+  isReversal?: boolean;
+  reversesId?: string;
+  reversedById?: string;
+}
+
+export interface CashBookEntry extends VoidableFields {
+  id: string;                 // e.g. "CBR-173..."
+  entryNumber: string;        // e.g. "RZM-1001" / "CBR-1001"
+  date: string;               // YYYY-MM-DD or ISO timestamp
+  entryType: CashBookEntryType;
+  classification: RoznamchaClassification; // Personal/Loan/Owner/Transfer never pollutes P&L Profit
+  affectsProfit: boolean;     // Always false for personal/loans/drawings/transfers/reversals
+  direction: 'in' | 'out' | 'transfer';
+  amount: number;             // PKR (always positive)
+  channel: CashChannel;       // Primary channel ('cash_drawer' or 'bank')
+  fromChannel?: CashChannel;  // Used by contra_transfer
+  toChannel?: CashChannel;    // Used by contra_transfer
+  paymentMethod?: 'Cash' | 'Bank Transfer' | 'Online / Raast' | 'Cheque' | 'Other';
+  category?: string;          // e.g. "Household / Rashan", "Home Electricity", "Shop Float", "Bank Deposit"
+  partyName?: string;         // Counterparty for Qarz, Personal payee, Owner name, or Bank title
+  partyPhone?: string;
+  referenceNumber?: string;
+  linkedLoanId?: string;      // Links repayment to original loan_given or loan_taken entry
+  linkedClosingId?: string;   // Links adjustment to DailyClosing
+  sourceEntityType?: string;  // For void_reversal: 'sale' | 'purchase' | 'expense' | 'customer_return' | 'vendor_return' | 'customer_ledger' | 'vendor_ledger' | 'cash_book' | 'daily_closing'
+  sourceEntityId?: string;    // Reference ID of reversed document
+  title: string;
+  notes?: string;
+  createdBy?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface CashDenominationCount {
+  5000: number;
+  1000: number;
+  500: number;
+  100: number;
+  50: number;
+  20: number;
+  10: number;
+  coins: number;
+}
+
+export interface DailyClosing extends VoidableFields {
+  id: string;
+  closingNumber: string;      // e.g. "CLS-1001"
+  date: string;               // YYYY-MM-DD business date
+  openingDrawerBalance: number;
+  drawerInflows: number;
+  drawerOutflows: number;
+  expectedDrawerClosing: number;
+  physicalDrawerCount: number;
+  variance: number;           // physicalDrawerCount - expectedDrawerClosing (+ over, - short)
+  denominations?: CashDenominationCount;
+  expectedBankClosing: number;
+  actualBankBalance?: number;
+  variancePosted?: boolean;
+  varianceCashBookEntryId?: string;
+  closedBy?: string;
+  notes?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export type SystemAuditAction =
+  | 'void'
+  | 'reversal'
+  | 'create'
+  | 'update'
+  | 'closing'
+  | 'cash_book_create'
+  | 'daily_closing'
+  | 'daily_closing_void'
+  | 'target_update'
+  | 'repair';
+
+export type SystemAuditEntityType =
+  | 'sale'
+  | 'purchase'
+  | 'purchase_order'
+  | 'expense'
+  | 'customer_return'
+  | 'vendor_return'
+  | 'customer_ledger'
+  | 'vendor_ledger'
+  | 'customer'
+  | 'vendor'
+  | 'product'
+  | 'quotation'
+  | 'demand'
+  | 'cash_book'
+  | 'daily_closing'
+  | 'settings';
+
+export interface SystemAuditLog {
+  id: string;
+  timestamp: string;
+  action: SystemAuditAction;
+  entityType: SystemAuditEntityType;
+  entityId: string;
+  referenceNumber?: string;
+  partyName?: string;
+  amount?: number;
+  cashImpact?: number;        // + or - impact on total Cash in Hand
+  drawerImpact?: number;      // + or - impact on Cash Drawer
+  bankImpact?: number;        // + or - impact on Bank
+  stockImpactSummary?: string;
+  reason?: string;
+  reversalId?: string;
+  performedBy?: string;
+  summary: string;
+  details?: string;
+}
+
+export interface UnifiedRoznamchaRow {
+  id: string;
+  date: string;
+  calendarDate: string;
+  timestamp: string;
+  sortTime: number;
+  entryNumber: string;
+  sourceModule:
+    | 'sale'
+    | 'customer_ledger'
+    | 'customer_return'
+    | 'vendor_return'
+    | 'expense'
+    | 'purchase'
+    | 'vendor_ledger'
+    | 'cash_book';
+  sourceId: string;
+  entryType: string;
+  entryTypeLabel: string;
+  classification: RoznamchaClassification;
+  affectsProfit: boolean;
+  isVoided: boolean;
+  isReversal: boolean;
+  reversesId?: string;
+  voidReason?: string;
+  party: string;
+  partyName: string;
+  method: string;
+  paymentMethod: string;
+  channel: CashChannel | 'split';
+  title: string;
+  description: string;
+  details: string;
+  notes?: string;
+  refNumber: string;
+  cashIn: number;
+  cashOut: number;
+  inflow: number;
+  outflow: number;
+  drawerDelta: number;
+  bankDelta: number;
+  totalDelta: number;
+  runningDrawerBalance: number;
+  runningBankBalance: number;
+  runningTotalBalance: number;
+  rawObject?: any;
+}
+
+export interface LoanAccountSummary {
+  loanId: string;
+  entryNumber: string;
+  date: string;
+  lastDate: string;
+  loanKind: 'loan_given' | 'loan_taken';
+  loanType: 'loan_given' | 'loan_taken';
+  partyName: string;
+  partyPhone?: string;
+  principal: number;
+  principalAmount: number;
+  settledAmount: number;
+  repaidAmount: number;
+  outstandingAmount: number;
+  status: 'open' | 'partial' | 'settled';
+  channel: CashChannel;
+  notes?: string;
+  entries: CashBookEntry[];
+}
+
+export interface RoznamchaSummary {
+  // Balances (Single Source of Truth)
+  openingCashBalance: number;
+  openingDrawerBalance: number;
+  openingBankBalance: number;
+
+  closingCashBalance: number;
+  closingDrawerBalance: number;
+  closingBankBalance: number;
+
+  // All-time live totals
+  currentDrawerBalance: number;
+  currentBankBalance: number;
+  totalCashInHand: number;
+
+  // Period Totals
+  totalCashInflows: number;
+  totalCashOutflows: number;
+  netCashFlow: number;
+
+  // Business vs Non-P&L Separation (keeps business profit pure)
+  businessCashInflows: number;
+  businessCashOutflows: number;
+  netBusinessCashFlow: number;
+  periodBusinessIn: number;
+  periodBusinessOut: number;
+
+  personalInflows: number;
+  personalOutflows: number;
+  periodPersonalIn: number;
+  periodPersonalOut: number;
+  netPersonalFlow: number;
+
+  ownerCapitalAdded: number;
+  ownerWithdrawals: number;
+  periodOwnerCapitalAdded: number;
+  periodOwnerWithdrawals: number;
+
+  loansGivenTotal: number;
+  loansGivenRepaid: number;
+  loansTakenTotal: number;
+  loansTakenRepaid: number;
+  periodLoanGiven: number;
+  periodLoanGivenRepaid: number;
+  periodLoanTaken: number;
+  periodLoanTakenRepaid: number;
+
+  contraDrawerToBank: number;
+  contraBankToDrawer: number;
+  closingAdjustmentsNet: number;
+
+  // All-time Open Loan Books
+  openQarzDiyaReceivable: number;
+  openQarzLiyaPayable: number;
+}
+
+export interface VendorTargetCapBreakdown {
+  vendorId: string;
+  vendorName: string;
+  currentBalance: number;
+  yearlyPaybackTarget: number;
+  yearlyPaid: number;
+  monthlyCap: number;
+  monthlyPurchased: number;
+  yearlyProgressPct: number;
+  monthlyCapPct: number;
+  isMonthlyCapExceeded: boolean;
+}
+
+export interface SupplierTargetAndCapMetrics {
+  year: number;
+  month: string;
+  monthLabel: string;
+  // Yearly Supplier Payback Target
+  yearlyPaybackTarget: number;
+  ytdSupplierPayments: number;
+  yearlyPaybackActual: number;
+  remainingPaybackTarget: number;
+  yearlyPaybackProgressPct: number;
+  monthsRemainingInYear: number;
+  requiredMonthlyPace: number;
+  // Monthly Purchase Cap
+  monthlyPurchaseCap: number;
+  currentMonthPurchases: number;
+  monthlyPurchaseActual: number;
+  remainingPurchaseHeadroom: number;
+  monthlyPurchaseRemaining: number;
+  monthlyCapUsagePct: number;
+  monthlyCapUsedPct: number;
+  isPurchaseCapExceeded: boolean;
+  isMonthlyCapExceeded: boolean;
+  isApproachingPurchaseCap: boolean;
+  vendorBreakdown: VendorTargetCapBreakdown[];
+}
+
+

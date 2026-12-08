@@ -1,5 +1,5 @@
 import { Product, Sale, ProductVelocityMetrics, InventoryVelocityTier, InventoryVelocitySummary } from '../types';
-import { subDays, getTime } from 'date-fns';
+import { subDays, differenceInCalendarDays } from 'date-fns';
 import { formatPKR } from './pricing';
 
 export interface SmartROPInsight {
@@ -17,7 +17,7 @@ export interface SmartROPInsight {
 export function buildProductSalesMap(sales: Sale[]): Map<string, { time: number, qty: number }[]> {
   const map = new Map<string, { time: number, qty: number }[]>();
   for (const s of sales) {
-    if (!s.date) continue;
+    if (s.isVoided || s.isReversal || !s.date) continue;
     const time = new Date(s.date).getTime();
     for (const item of s.items) {
       if (!map.has(item.productId)) {
@@ -38,25 +38,41 @@ export interface ProductSaleEvent {
   saleId: string;
 }
 
+function parseSaleTimeSafe(dateStr?: string): number {
+  if (!dateStr) return NaN;
+  const trimmed = dateStr.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return new Date(`${trimmed}T12:00:00`).getTime();
+  }
+  return new Date(trimmed).getTime();
+}
+
 export function buildProductSalesActivityMap(sales: Sale[]): Map<string, ProductSaleEvent[]> {
   const map = new Map<string, ProductSaleEvent[]>();
   for (const s of sales) {
-    if (!s.date) continue;
-    const time = new Date(s.date).getTime();
+    if (s.isVoided || s.isReversal) continue;
+    const rawDate = s.date || s.createdAt;
+    if (!rawDate) continue;
+    const time = parseSaleTimeSafe(rawDate);
     if (isNaN(time)) continue;
 
     for (const item of s.items || []) {
       if (!item.productId) continue;
+      const qty =
+        item.netQuantity !== undefined
+          ? Number(item.netQuantity)
+          : Math.max(0, Number(item.quantity || 0) - Number(item.returnedQuantity || 0));
+      if (qty <= 0) continue; // Ignore fully returned line items
+
       if (!map.has(item.productId)) {
         map.set(item.productId, []);
       }
-      const qty = item.netQuantity !== undefined ? item.netQuantity : (item.quantity || 0);
-      const unitPrice = item.unitPrice || 0;
-      const revenue = item.netTotalPrice !== undefined ? item.netTotalPrice : (qty * unitPrice);
+      const unitPrice = Number(item.unitPrice || 0);
+      const revenue = item.netTotalPrice !== undefined ? Number(item.netTotalPrice) : qty * unitPrice;
       map.get(item.productId)!.push({
         time,
-        dateStr: s.date,
-        qty: Math.max(0, qty),
+        dateStr: rawDate,
+        qty,
         unitPrice,
         revenue: Math.max(0, revenue),
         saleId: s.id,
@@ -71,11 +87,6 @@ export function calculateProductVelocity(
   salesEvents: ProductSaleEvent[] = [],
   now = new Date()
 ): ProductVelocityMetrics {
-  const nowTime = now.getTime();
-  const thirtyDaysAgo = subDays(now, 30).getTime();
-  const sixtyDaysAgo = subDays(now, 60).getTime();
-  const ninetyDaysAgo = subDays(now, 90).getTime();
-
   let totalUnitsSold = 0;
   let totalRevenue = 0;
   let unitsLast30Days = 0;
@@ -85,21 +96,26 @@ export function calculateProductVelocity(
   let latestSaleTime: number | null = null;
   let latestSaleDateStr: string | null = null;
   const distinctInvoices = new Set<string>();
+  const distinctInvoicesLast90Days = new Set<string>();
 
   for (const ev of salesEvents) {
+    if (ev.qty <= 0) continue;
+    const daysAgo = Math.max(0, differenceInCalendarDays(now, new Date(ev.time)));
+
     totalUnitsSold += ev.qty;
     totalRevenue += ev.revenue;
     distinctInvoices.add(ev.saleId);
 
-    if (ev.time >= thirtyDaysAgo) {
+    if (daysAgo <= 30) {
       unitsLast30Days += ev.qty;
       revenueLast30Days += ev.revenue;
     }
-    if (ev.time >= sixtyDaysAgo) {
+    if (daysAgo <= 60) {
       unitsLast60Days += ev.qty;
     }
-    if (ev.time >= ninetyDaysAgo) {
+    if (daysAgo <= 90) {
       unitsLast90Days += ev.qty;
+      distinctInvoicesLast90Days.add(ev.saleId);
     }
 
     if (latestSaleTime === null || ev.time > latestSaleTime) {
@@ -108,8 +124,9 @@ export function calculateProductVelocity(
     }
   }
 
+  const salesCountLast90Days = distinctInvoicesLast90Days.size;
   const daysSinceLastSale = latestSaleTime !== null
-    ? Math.max(0, Math.floor((nowTime - latestSaleTime) / (1000 * 60 * 60 * 24)))
+    ? Math.max(0, differenceInCalendarDays(now, new Date(latestSaleTime)))
     : null;
 
   const currentStock = typeof p.stockQuantity === 'number' && !isNaN(p.stockQuantity) ? p.stockQuantity : 0;
@@ -125,92 +142,82 @@ export function calculateProductVelocity(
   // Days of inventory cover:
   let stockDaysOfCover = 999999;
   if (dailySalesRate > 0) {
-    stockDaysOfCover = Number((currentStock / dailySalesRate).toFixed(1));
+    stockDaysOfCover = Number((Math.max(0, currentStock) / dailySalesRate).toFixed(1));
   } else if (unitsLast30Days > 0) {
-    stockDaysOfCover = Number((currentStock / (unitsLast30Days / 30)).toFixed(1));
+    stockDaysOfCover = Number((Math.max(0, currentStock) / (unitsLast30Days / 30)).toFixed(1));
   }
 
   // Monthly turnover ratio
   const monthlyTurnoverRatio = currentStock > 0 ? Number((unitsLast30Days / currentStock).toFixed(2)) : 0;
 
-  // Age of product in system
-  const createdTime = p.createdAt ? new Date(p.createdAt).getTime() : 0;
-  const daysSinceCreation = createdTime > 0 ? Math.max(0, Math.floor((nowTime - createdTime) / (1000 * 60 * 60 * 24))) : 999;
-
-  // Velocity Tier Decision:
-  let velocityTier: InventoryVelocityTier = 'moderate';
-  let tierLabel = 'Steady Mover ⚡';
-  let tierBadgeColor = 'bg-blue-100 text-blue-900 border-blue-300';
-  let recommendation = 'Consistent healthy turnover. Maintain standard buffer stock.';
+  // Exact 4-Way Inventory Division Rules:
+  // 1. Fast Moving: Last sale within 30 days AND at least 3 sales in the last 90 days
+  // 2. Steady Moving: Sold in the last 90 days, but doesn't meet the fast rule
+  // 3. Slow Moving: Last sale 91–180 days ago
+  // 4. Dead: No sale in 180+ days (> 180 days), or never sold since stocked (daysSinceLastSale === null)
+  let velocityTier: InventoryVelocityTier;
+  let tierLabel: string;
+  let tierBadgeColor: string;
+  let recommendation: string;
   let isStockoutRisk = false;
   let isOverstocked = false;
 
-  if (currentStock <= 0) {
-    velocityTier = 'out_of_stock';
-    if (unitsLast30Days >= 3 || unitsLast60Days >= 6) {
-      isStockoutRisk = true;
-      tierLabel = 'Stockout (High Demand!) 🚨';
-      tierBadgeColor = 'bg-rose-100 text-rose-900 border-rose-300';
-      recommendation = 'CRITICAL: High customer demand item is completely out of stock! Create a Purchase Order immediately.';
+  if (daysSinceLastSale === null || daysSinceLastSale > 180) {
+    velocityTier = 'dead';
+    tierLabel = 'Dead Stock 💀';
+    tierBadgeColor = 'bg-purple-100 text-purple-900 border-purple-300';
+    isOverstocked = currentStock > 0;
+    if (daysSinceLastSale === null) {
+      recommendation = currentStock > 0
+        ? `Never sold since stocked. ₨ ${formatPKR(tiedUpCapital)} locked in idle capital. Consider clearance pricing or supplier return.`
+        : 'Never sold since stocked (currently 0 stock). Review demand before reordering.';
     } else {
-      tierLabel = 'Out of Stock';
-      tierBadgeColor = 'bg-slate-100 text-slate-700 border-slate-300';
-      recommendation = 'Zero stock on hand. Review demand before reordering.';
+      recommendation = currentStock > 0
+        ? `No sales in ${daysSinceLastSale} days (180+ days inactive). ₨ ${formatPKR(tiedUpCapital)} locked in idle capital. Recommend clearance discount or vendor return.`
+        : `No sales in ${daysSinceLastSale} days (180+ days inactive) and currently 0 stock.`;
     }
-  } else {
-    // Has physical stock
-    if (totalUnitsSold === 0 && daysSinceCreation <= 30) {
-      velocityTier = 'new_unsold';
-      tierLabel = 'New Arrival 🆕';
-      tierBadgeColor = 'bg-cyan-100 text-cyan-900 border-cyan-300';
-      recommendation = 'New addition to inventory. Monitor customer demand over the next 30 days.';
-    } else if (daysSinceLastSale === null || daysSinceLastSale >= 60 || (unitsLast60Days === 0 && daysSinceCreation > 30)) {
-      velocityTier = 'dead';
-      tierLabel = 'Dead Stock 💀';
-      tierBadgeColor = 'bg-purple-100 text-purple-900 border-purple-300';
-      const daysStr = daysSinceLastSale !== null ? `${daysSinceLastSale} days` : 'recorded history';
-      recommendation = `No sales in ${daysStr}. ₨ ${formatPKR(tiedUpCapital)} locked in idle capital. Recommend 15–25% clearance discount, promotional bundles, or vendor return debit note.`;
-    } else if (
-      unitsLast30Days >= 5 ||
-      (unitsLast60Days >= 10 && daysSinceLastSale !== null && daysSinceLastSale <= 15) ||
-      (unitsLast30Days >= 3 && distinctInvoices.size >= 3)
-    ) {
-      velocityTier = 'fast';
-      tierLabel = 'Fast Selling 🔥';
-      tierBadgeColor = 'bg-emerald-100 text-emerald-900 border-emerald-300';
+  } else if (daysSinceLastSale <= 30 && salesCountLast90Days >= 3) {
+    velocityTier = 'fast';
+    tierLabel = 'Fast Selling 🔥';
+    tierBadgeColor = 'bg-emerald-100 text-emerald-900 border-emerald-300';
 
-      if (stockDaysOfCover <= 14) {
-        isStockoutRisk = true;
-        recommendation = `URGENT RESTOCK: Only ~${Math.round(stockDaysOfCover)} days of stock remaining at current velocity (${unitsLast30Days} pcs/mo). Restock now to prevent lost revenue!`;
-      } else if (stockDaysOfCover <= 30) {
-        recommendation = `High velocity item (~${Math.round(stockDaysOfCover)} days of cover). Normal lead time replenishment is recommended.`;
-      } else {
-        recommendation = `Top revenue driver selling fast (${unitsLast30Days} pcs/30d) with a safe buffer (~${Math.round(stockDaysOfCover)} days).`;
-      }
-    } else if (
-      (daysSinceLastSale !== null && daysSinceLastSale >= 35 && unitsLast30Days <= 1) ||
-      (stockDaysOfCover >= 120 && currentStock >= 8) ||
-      (unitsLast30Days <= 1 && unitsLast60Days <= 2)
-    ) {
-      velocityTier = 'slow';
-      tierLabel = 'Slow Moving 🐢';
-      tierBadgeColor = 'bg-amber-100 text-amber-900 border-amber-300';
-      isOverstocked = stockDaysOfCover >= 120;
-      recommendation = isOverstocked
-        ? `Overstocked with ~${Math.round(stockDaysOfCover)} days of cover (${currentStock} pcs on hand). Pause reordering until stock depletes.`
-        : `Sluggish sales pace (last sold ${daysSinceLastSale || 0} days ago). Tied capital: ₨ ${formatPKR(tiedUpCapital)}. Monitor carefully.`;
+    if (currentStock <= 0) {
+      isStockoutRisk = true;
+      recommendation = `STOCKOUT ALERT: Fast-moving item (${salesCountLast90Days} sales in 90d) has 0 stock on hand! Reorder immediately.`;
+    } else if (stockDaysOfCover <= 14) {
+      isStockoutRisk = true;
+      recommendation = `URGENT RESTOCK: Only ~${Math.round(stockDaysOfCover)} days of cover left (${salesCountLast90Days} sales in 90d, ${unitsLast30Days} pcs/30d). Reorder now!`;
+    } else if (stockDaysOfCover <= 30) {
+      recommendation = `Fast mover (${salesCountLast90Days} sales in 90d, ~${Math.round(stockDaysOfCover)}d cover). Plan standard lead-time reorder.`;
     } else {
-      velocityTier = 'moderate';
-      tierLabel = 'Steady Mover ⚡';
-      tierBadgeColor = 'bg-blue-100 text-blue-900 border-blue-300';
-      recommendation = `Steady sales (${unitsLast30Days} pcs/mo) with balanced stock cover (~${Math.round(stockDaysOfCover)} days).`;
+      recommendation = `Top fast mover (${salesCountLast90Days} sales in 90d, last sold ${daysSinceLastSale}d ago) with healthy stock (~${Math.round(stockDaysOfCover)}d cover).`;
     }
+  } else if (daysSinceLastSale <= 90) {
+    velocityTier = 'moderate';
+    tierLabel = 'Steady Mover ⚡';
+    tierBadgeColor = 'bg-blue-100 text-blue-900 border-blue-300';
+    const reason =
+      daysSinceLastSale <= 30
+        ? `${salesCountLast90Days} sale(s) in last 90d (<3 needed for Fast)`
+        : `Last sold ${daysSinceLastSale}d ago`;
+    recommendation = currentStock <= 0
+      ? `Steady mover (${reason}), currently 0 stock. Review demand for replenishment.`
+      : `Steady mover (${reason}). Maintain balanced buffer stock.`;
+  } else {
+    // daysSinceLastSale between 91 and 180 inclusive
+    velocityTier = 'slow';
+    tierLabel = 'Slow Moving 🐢';
+    tierBadgeColor = 'bg-amber-100 text-amber-900 border-amber-300';
+    isOverstocked = currentStock > 0 && stockDaysOfCover >= 120;
+    recommendation = currentStock > 0
+      ? `Last sale ${daysSinceLastSale} days ago (91–180 days window). Tied capital: ₨ ${formatPKR(tiedUpCapital)}. Pause reordering until stock moves.`
+      : `Last sale ${daysSinceLastSale} days ago (91–180 days window) with 0 stock on hand.`;
   }
 
   // Normalized velocity score (0 to 100)
   const recencyBonus = daysSinceLastSale !== null ? Math.max(0, 30 - daysSinceLastSale) : 0;
-  const volumeBonus = Math.min(50, unitsLast30Days * 5);
-  const freqBonus = Math.min(20, distinctInvoices.size * 4);
+  const volumeBonus = Math.min(45, unitsLast30Days * 5);
+  const freqBonus = Math.min(25, salesCountLast90Days * 5);
   const velocityScore = Math.min(100, Math.round(volumeBonus + freqBonus + recencyBonus));
 
   return {
@@ -227,6 +234,7 @@ export function calculateProductVelocity(
     tiedUpCapital,
     totalUnitsSold,
     totalSalesCount: distinctInvoices.size,
+    salesCountLast90Days,
     totalRevenue,
     unitsLast30Days,
     revenueLast30Days,
@@ -256,6 +264,7 @@ export function calculateAllInventoryVelocity(
   const result = new Map<string, ProductVelocityMetrics>();
 
   for (const p of products) {
+    if (p.isVoided) continue;
     const events = activityMap.get(p.id) || [];
     result.set(p.id, calculateProductVelocity(p, events, now));
   }

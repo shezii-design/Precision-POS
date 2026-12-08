@@ -315,22 +315,22 @@ export const ProductCard: React.FC<ProductCardProps> = React.memo(({
               <div className="flex flex-wrap items-center gap-1.5 mt-2 text-xs">
                 {velocity.velocityTier === 'fast' && (
                   <span className="font-bold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
-                    🔥 {velocity.unitsLast30Days} sold/30d {velocity.stockDaysOfCover < 1000 ? `• ~${Math.round(velocity.stockDaysOfCover)}d cover` : ''}
+                    🔥 {velocity.salesCountLast90Days} sales/90d • {velocity.daysSinceLastSale}d ago
                   </span>
                 )}
                 {velocity.velocityTier === 'dead' && (
                   <span className="font-bold text-purple-800 bg-purple-50 px-2 py-0.5 rounded-md border border-purple-200">
-                    💀 Idle Capital: ₨ {formatPKR(velocity.tiedUpCapital)}
+                    💀 {velocity.daysSinceLastSale !== null ? `${velocity.daysSinceLastSale}d no sale` : 'Never Sold'} • ₨ {formatPKR(velocity.tiedUpCapital)}
                   </span>
                 )}
                 {velocity.velocityTier === 'slow' && (
                   <span className="font-semibold text-amber-800 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-200">
-                    🐢 Slow • {velocity.daysSinceLastSale ? `${velocity.daysSinceLastSale}d since sale` : 'Rare'}
+                    🐢 Slow • {velocity.daysSinceLastSale}d ago (91–180d)
                   </span>
                 )}
                 {velocity.velocityTier === 'moderate' && (
                   <span className="font-semibold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md border border-blue-200">
-                    ⚡ Steady • {velocity.unitsLast30Days} sold/mo
+                    ⚡ Steady • {velocity.salesCountLast90Days} sale(s)/90d
                   </span>
                 )}
                 {velocity.isStockoutRisk && (

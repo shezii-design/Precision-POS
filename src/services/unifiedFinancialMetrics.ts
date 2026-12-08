@@ -149,13 +149,19 @@ export function calculateUnifiedMetrics(params: {
   products: Product[] | Map<string, Product>;
 }): UnifiedSalesAndProfitMetrics {
   const {
-    sales = [],
-    customerReturns = [],
-    vendorReturns = [],
-    purchases = [],
-    expenses = [],
+    sales: rawSales = [],
+    customerReturns: rawCustomerReturns = [],
+    vendorReturns: rawVendorReturns = [],
+    purchases: rawPurchases = [],
+    expenses: rawExpenses = [],
     products,
   } = params;
+
+  const sales = rawSales.filter(s => !s.isVoided && !s.isReversal);
+  const customerReturns = rawCustomerReturns.filter(r => !r.isVoided && !r.isReversal);
+  const vendorReturns = rawVendorReturns.filter(vr => !vr.isVoided && !vr.isReversal);
+  const purchases = rawPurchases.filter(p => !p.isVoided && !p.isReversal);
+  const expenses = rawExpenses.filter(e => !e.isVoided && !e.isReversal);
 
   const prodMap = products instanceof Map ? products : buildProductLookupMap(products);
 
@@ -387,6 +393,7 @@ export function calculateInventoryValuation(products: Product[]): InventoryValua
   let healthyStockCount = 0;
 
   for (const p of products) {
+    if (p.isVoided) continue;
     const stock = safeFinancialNumber(p.stockQuantity, 0);
     const minAlert = safeFinancialNumber(p.minStockAlert, 5);
 
@@ -451,13 +458,15 @@ export function calculateBalanceSheetSnapshot(params: {
     expenses = [],
   } = params;
 
-  const inventory = calculateInventoryValuation(products);
+  const activeProducts = products.filter(p => !p.isVoided);
+  const inventory = calculateInventoryValuation(activeProducts);
 
   // Customer Receivables (money owed to us) using standard calculateCustomerNetBalance
   let totalReceivables = 0;
   let debtorCustomersCount = 0;
 
   for (const c of customers) {
+    if (c.isVoided) continue;
     const bal = calculateCustomerNetBalance(
       c.id,
       c.openingBalance || 0,
@@ -479,6 +488,7 @@ export function calculateBalanceSheetSnapshot(params: {
   let creditorVendorsCount = 0;
 
   for (const v of vendors) {
+    if (v.isVoided) continue;
     const bal = calculateVendorBalance(
       v.id,
       vendors,
@@ -498,6 +508,7 @@ export function calculateBalanceSheetSnapshot(params: {
   // All time operating expenses total
   let totalExpensesAllTime = 0;
   for (const e of expenses) {
+    if (e.isVoided || e.isReversal) continue;
     totalExpensesAllTime = addFinancial(totalExpensesAllTime, safeFinancialNumber(e.amount, 0));
   }
 

@@ -40,7 +40,11 @@ import {
   Expense,
   ExpenseCategory,
   ExpenseFilterOptions,
-  DiscrepancyLog
+  DiscrepancyLog,
+  CashBookEntry,
+  CashChannel,
+  DailyClosing,
+  SystemAuditLog
 } from '../types';
 import { DEFAULT_PRICING_SETTINGS, generateProductSellingPrices } from './pricing';
 import { getEnvSupabaseConfig } from './supabase';
@@ -75,6 +79,9 @@ const QUOTATIONS_KEY = 'kfh_inventory_quotations_v1';
 const PURCHASE_ORDERS_KEY = 'kfh_inventory_purchase_orders_v1';
 const DEMANDS_KEY = 'kfh_inventory_demands_v1';
 const EXPENSES_KEY = 'kfh_inventory_expenses_v1';
+const CASH_BOOK_KEY = 'kfh_cash_book_entries_v1';
+const DAILY_CLOSINGS_KEY = 'kfh_daily_closings_v1';
+const SYSTEM_AUDIT_LOGS_KEY = 'kfh_system_audit_logs_v1';
 
 const CLEAN_STORAGE_VERSION_KEY = 'kfh_inventory_clean_state_v1';
 
@@ -133,6 +140,9 @@ export function ensureCleanStorage(): void {
       [PURCHASE_ORDERS_KEY]: [],
       [DEMANDS_KEY]: [],
       [EXPENSES_KEY]: [],
+      [CASH_BOOK_KEY]: [],
+      [DAILY_CLOSINGS_KEY]: [],
+      [SYSTEM_AUDIT_LOGS_KEY]: [],
       [STOCK_LOGS_KEY]: [],
       [BRANDS_KEY]: [],
       [TYPES_KEY]: [],
@@ -711,6 +721,7 @@ export function getCustomerLastPrice(
   );
 
   for (const sale of sortedSales) {
+    if (sale.isVoided || sale.isReversal) continue;
     if (sale.customerName && sale.customerName.trim().toLowerCase() === normalizedCustomer) {
       const matchedItem = sale.items.find(item => item.productId === productId);
       if (matchedItem && matchedItem.unitPrice > 0) {
@@ -1304,8 +1315,9 @@ export function calculateCustomerNetBalance(
     if (custObj?.linkedVendorId) matchedVendorIds.add(custObj.linkedVendorId);
   }
 
-  // 1. Filter sales for this customer by ID, counterparty link, or normalized Name match
+  // 1. Filter sales for this customer by ID, counterparty link, or normalized Name match (active non-voided)
   const customerSales = sales.filter(s => {
+    if (s.isVoided || s.isReversal) return false;
     if (s.customerId && (matchedCustomerIds.has(s.customerId) || matchedVendorIds.has(s.customerId))) return true;
     if (s.vendorId && matchedVendorIds.has(s.vendorId)) return true;
     const sCustNorm = normalizeEntityName(s.customerName);
@@ -1315,8 +1327,9 @@ export function calculateCustomerNetBalance(
     return false;
   });
 
-  // 2. Filter direct ledger entries for this customer (deduplicated)
+  // 2. Filter direct ledger entries for this customer (deduplicated, active non-voided)
   const customerEntries = deduplicateCustomerLedger(ledgerEntries).filter(e => {
+    if (e.isVoided || e.isReversal) return false;
     if (e.customerId && (matchedCustomerIds.has(e.customerId) || matchedVendorIds.has(e.customerId))) return true;
     const eCustNorm = normalizeEntityName(e.customerName);
     if (eCustNorm && (eCustNorm === cNameNorm || (vNameNorm && eCustNorm === vNameNorm))) return true;
@@ -1326,9 +1339,11 @@ export function calculateCustomerNetBalance(
   // 2.5 Filter matching vendor ledger entries early so direct sale cash_received entries are not double-subtracted
   const vEntries = matchingVendor
     ? deduplicateVendorLedger(resolvedVendorLedger).filter(e =>
-        (e.vendorId && (matchedVendorIds.has(e.vendorId) || matchedCustomerIds.has(e.vendorId))) ||
-        (vNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === vNameNorm) ||
-        (cNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === cNameNorm)
+        !e.isVoided && !e.isReversal && (
+          (e.vendorId && (matchedVendorIds.has(e.vendorId) || matchedCustomerIds.has(e.vendorId))) ||
+          (vNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === vNameNorm) ||
+          (cNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === cNameNorm)
+        )
       )
     : [];
 
@@ -1351,7 +1366,7 @@ export function calculateCustomerNetBalance(
     totalSalesCashReceived = addFinancial(totalSalesCashReceived, checkoutCash);
   }
   
-  const allCustomerReturns = getStoredCustomerReturns();
+  const allCustomerReturns = getStoredCustomerReturns().filter(r => !r.isVoided && !r.isReversal);
   let ledgerDebits = 0;
   let ledgerCredits = 0;
   let openEntryChosen: CustomerLedgerEntry | null = null;
@@ -1393,9 +1408,11 @@ export function calculateCustomerNetBalance(
   let vendorDebits = 0;
   if (matchingVendor) {
     const vPurchases = resolvedPurchases.filter(p =>
-      (p.vendorId && (matchedVendorIds.has(p.vendorId) || matchedCustomerIds.has(p.vendorId))) ||
-      (p.customerId && matchedCustomerIds.has(p.customerId)) ||
-      (p.vendorName && (normalizeEntityName(p.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(p.vendorName) === cNameNorm)))
+      !p.isVoided && !p.isReversal && (
+        (p.vendorId && (matchedVendorIds.has(p.vendorId) || matchedCustomerIds.has(p.vendorId))) ||
+        (p.customerId && matchedCustomerIds.has(p.customerId)) ||
+        (p.vendorName && (normalizeEntityName(p.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(p.vendorName) === cNameNorm)))
+      )
     );
     for (const p of vPurchases) {
       vendorPurchasesTotal = addFinancial(vendorPurchasesTotal, p.totalAmount || 0);
@@ -1526,20 +1543,23 @@ export function computeCustomerLedgerRows(
   if (matchingVendor?.id) matchedVendorIds.add(matchingVendor.id);
   if (customer.linkedVendorId) matchedVendorIds.add(customer.linkedVendorId);
 
-  // 1. Direct Customer Ledger Entries for this customer (deduplicated)
+  // 1. Direct Customer Ledger Entries for this customer (deduplicated, active non-voided)
   const directEntries = deduplicateCustomerLedger(ledgerEntries).filter(e => {
+    if (e.isVoided || e.isReversal) return false;
     if (e.customerId && (matchedCustomerIds.has(e.customerId) || matchedVendorIds.has(e.customerId))) return true;
     const eCustNorm = normalizeEntityName(e.customerName);
     if (eCustNorm && (eCustNorm === cNameNorm || (vNameNorm && eCustNorm === vNameNorm))) return true;
     return false;
   });
 
-  // Counterparty Vendor Ledger entries (if customer is also a supplier)
+  // Counterparty Vendor Ledger entries (if customer is also a supplier, active non-voided)
   const matchingVendorEntries = matchingVendor
     ? deduplicateVendorLedger(resolvedVendorLedger).filter(e =>
-        (e.vendorId && (matchedVendorIds.has(e.vendorId) || matchedCustomerIds.has(e.vendorId))) ||
-        (vNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === vNameNorm) ||
-        (cNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === cNameNorm)
+        !e.isVoided && !e.isReversal && (
+          (e.vendorId && (matchedVendorIds.has(e.vendorId) || matchedCustomerIds.has(e.vendorId))) ||
+          (vNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === vNameNorm) ||
+          (cNameNorm && e.vendorName && normalizeEntityName(e.vendorName) === cNameNorm)
+        )
       )
     : [];
 
@@ -1615,8 +1635,9 @@ export function computeCustomerLedgerRows(
     });
   }
 
-  // 3. Sales made to this customer
+  // 3. Sales made to this customer (active non-voided)
   const customerSales = sales.filter(s => {
+    if (s.isVoided || s.isReversal) return false;
     if (s.customerId && (matchedCustomerIds.has(s.customerId) || matchedVendorIds.has(s.customerId))) return true;
     if (s.vendorId && matchedVendorIds.has(s.vendorId)) return true;
     const sCustNorm = normalizeEntityName(s.customerName);
@@ -1700,7 +1721,7 @@ export function computeCustomerLedgerRows(
     }
   }
 
-  const allCustomerReturns = getStoredCustomerReturns();
+  const allCustomerReturns = getStoredCustomerReturns().filter(r => !r.isVoided && !r.isReversal);
 
   // 4. Other Direct Customer Ledger Entries
   for (const entry of directEntries) {
@@ -1755,9 +1776,11 @@ export function computeCustomerLedgerRows(
   // 4.5. Counterparty Purchases & Vendor Ledger Entries if matching vendor exists
   if (matchingVendor) {
     const vPurchases = resolvedPurchases.filter(p =>
-      (p.vendorId && (matchedVendorIds.has(p.vendorId) || matchedCustomerIds.has(p.vendorId))) ||
-      (p.customerId && matchedCustomerIds.has(p.customerId)) ||
-      (p.vendorName && (normalizeEntityName(p.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(p.vendorName) === cNameNorm)))
+      !p.isVoided && !p.isReversal && (
+        (p.vendorId && (matchedVendorIds.has(p.vendorId) || matchedCustomerIds.has(p.vendorId))) ||
+        (p.customerId && matchedCustomerIds.has(p.customerId)) ||
+        (p.vendorName && (normalizeEntityName(p.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(p.vendorName) === cNameNorm)))
+      )
     );
 
     for (const pur of vPurchases) {
@@ -2015,9 +2038,16 @@ export function updateCustomerPayment(
 
 export function deleteCustomerPayment(
   entryId: string,
-  currentLedger: CustomerLedgerEntry[]
+  currentLedger: CustomerLedgerEntry[],
+  voidReason: string = 'Voided customer ledger entry',
+  voidedBy: string = 'Admin'
 ): CustomerLedgerEntry[] {
-  const updatedLedger = currentLedger.filter(e => e.id !== entryId);
+  const now = new Date().toISOString();
+  const updatedLedger = currentLedger.map(e =>
+    e.id === entryId && !e.isVoided
+      ? { ...e, isVoided: true, voidedAt: now, voidedBy, voidReason }
+      : e
+  );
   saveStoredCustomerLedger(updatedLedger);
   return updatedLedger;
 }
@@ -2218,21 +2248,38 @@ export function updateCustomerPaymentAndUpdateAll(
   };
 }
 
-export function deleteCustomerPaymentAndUpdateAll(
+export function voidCustomerPaymentAndReverse(
   entryId: string,
+  voidReason: string = 'Voided customer payment / ledger entry',
+  voidedBy: string = 'Admin',
   currentLedger: CustomerLedgerEntry[],
   currentCustomers: Customer[],
-  currentSales?: Sale[]
+  currentSales?: Sale[],
+  currentCashBook?: CashBookEntry[]
 ): {
   updatedLedgerEntries: CustomerLedgerEntry[];
   updatedCustomers: Customer[];
   updatedSales?: Sale[];
+  updatedCashBook: CashBookEntry[];
+  createdCashReversal?: CashBookEntry;
+  auditLogEntry?: SystemAuditLog;
 } {
   const existing = currentLedger.find(e => e.id === entryId);
+  const cashBookList = currentCashBook || getStoredCashBookEntries();
+  if (!existing || existing.isVoided) {
+    return {
+      updatedLedgerEntries: currentLedger,
+      updatedCustomers: currentCustomers,
+      updatedSales: currentSales,
+      updatedCashBook: cashBookList,
+    };
+  }
+
+  const now = new Date().toISOString();
   const salesList = currentSales || getStoredSales();
   let updatedSales = [...salesList];
 
-  if (existing && existing.type === 'payment_received' && existing.referenceId) {
+  if (existing.type === 'payment_received' && existing.referenceId) {
     const payAmount = Number(existing.credit ?? existing.amount ?? 0);
     let salesChanged = false;
     updatedSales = updatedSales.map(s => {
@@ -2249,7 +2296,7 @@ export function deleteCustomerPaymentAndUpdateAll(
           paymentStatus: newBalance <= 0 ? ('paid' as const) : (reversedReceived > 0 ? ('partial' as const) : ('credit' as const)),
           paymentType: newBalance <= 0 ? ('cash' as const) : (reversedReceived > 0 ? ('partial' as const) : ('credit' as const)),
           paymentMethod: reversedReceived > 0 ? (s.paymentMethod && s.paymentMethod.toLowerCase() !== 'credit' ? s.paymentMethod : 'Cash') : 'Credit',
-          updatedAt: new Date().toISOString(),
+          updatedAt: now,
         };
       }
       return s;
@@ -2259,12 +2306,111 @@ export function deleteCustomerPaymentAndUpdateAll(
     }
   }
 
-  const updatedLedger = deleteCustomerPayment(entryId, currentLedger);
+  const revId = `CLE-REV-${existing.id}-${Date.now()}`;
+  const isPayIn = existing.type === 'payment_received' || (existing.type as string) === 'credit';
+  const isRefundOut = existing.type === 'cash_refund';
+  const rawAmt = Number(existing.amount ?? (isPayIn ? existing.credit : existing.debit) ?? 0);
+
+  const reversalEntry: CustomerLedgerEntry = {
+    id: revId,
+    customerId: existing.customerId,
+    customerName: existing.customerName,
+    date: now,
+    type: 'adjustment',
+    entryCode: `VOID-${existing.entryCode || existing.id}`,
+    billNumber: existing.billNumber,
+    referenceId: existing.referenceId,
+    description: `REVERSAL of ${existing.entryCode || existing.id}: ${voidReason}`,
+    debit: isPayIn ? rawAmt : 0,
+    credit: isRefundOut ? rawAmt : 0,
+    amount: isPayIn ? rawAmt : -rawAmt,
+    paymentMethod: existing.paymentMethod,
+    receiptNumber: existing.receiptNumber,
+    isReversal: true,
+    reversesId: existing.id,
+    voidReason,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const updatedLedger = [
+    ...currentLedger.map(e =>
+      e.id === entryId
+        ? { ...e, isVoided: true, voidedAt: now, voidedBy, voidReason, reversedById: revId, updatedAt: now }
+        : e
+    ),
+    reversalEntry,
+  ];
+  saveStoredCustomerLedger(updatedLedger);
+
+  // Reverse cash impact in Roznamcha Cash Book if this wasn't a synthetic CR-PAY / adjustment
+  let updatedCashBook = [...cashBookList];
+  let createdCashReversal: CashBookEntry | undefined;
+  const shouldReverseCash = (isPayIn || isRefundOut) && rawAmt > 0 && !existing.id?.startsWith('CLE-CR-');
+  if (shouldReverseCash) {
+    const ch = resolveChannelFromMethodLocal(existing.paymentMethod);
+    createdCashReversal = {
+      id: `CBR-REV-CLE-${Date.now()}`,
+      entryNumber: getNextCashBookNumber(updatedCashBook),
+      date: now,
+      entryType: 'void_reversal',
+      classification: 'void_reversal',
+      affectsProfit: false,
+      direction: isPayIn ? 'out' : 'in',
+      amount: rawAmt,
+      channel: ch,
+      paymentMethod: existing.paymentMethod || 'Cash',
+      partyName: existing.customerName || 'Customer',
+      sourceEntityType: 'customer_ledger',
+      sourceEntityId: existing.id,
+      reversesId: existing.id,
+      isReversal: true,
+      voidReason,
+      title: `Void Customer ${isPayIn ? 'Payment' : 'Refund'} (${existing.entryCode || existing.id})`,
+      notes: `Reversed via Void & Reverse • Reason: ${voidReason}`,
+      createdBy: voidedBy,
+      createdAt: now,
+      updatedAt: now,
+    };
+    updatedCashBook = [createdCashReversal, ...updatedCashBook];
+    saveStoredCashBookEntries(updatedCashBook);
+  }
+
+  const auditLogEntry = appendSystemAuditLog({
+    action: 'void',
+    entityType: 'customer_ledger',
+    entityId: existing.id,
+    referenceNumber: existing.billNumber || existing.receiptNumber || existing.id,
+    partyName: existing.customerName,
+    amount: rawAmt,
+    cashImpact: createdCashReversal ? (createdCashReversal.direction === 'in' ? rawAmt : -rawAmt) : 0,
+    drawerImpact: createdCashReversal && createdCashReversal.channel === 'cash_drawer' ? (createdCashReversal.direction === 'in' ? rawAmt : -rawAmt) : 0,
+    bankImpact: createdCashReversal && createdCashReversal.channel === 'bank' ? (createdCashReversal.direction === 'in' ? rawAmt : -rawAmt) : 0,
+    reason: voidReason,
+    reversalId: revId,
+    performedBy: voidedBy,
+    summary: `Voided customer ledger entry ${existing.entryCode || existing.id} (₨ ${rawAmt.toLocaleString()})`,
+  });
+
   return {
     updatedLedgerEntries: updatedLedger,
     updatedCustomers: currentCustomers,
     updatedSales,
+    updatedCashBook,
+    createdCashReversal,
+    auditLogEntry,
   };
+}
+
+export function deleteCustomerPaymentAndUpdateAll(
+  entryId: string,
+  currentLedger: CustomerLedgerEntry[],
+  currentCustomers: Customer[],
+  currentSales?: Sale[],
+  voidReason: string = 'Voided customer payment entry',
+  voidedBy: string = 'Admin'
+) {
+  return voidCustomerPaymentAndReverse(entryId, voidReason, voidedBy, currentLedger, currentCustomers, currentSales);
 }
 
 /**
@@ -2735,27 +2881,59 @@ export function saveCustomerAndSyncCounterparty(
 }
 
 /**
- * Deletes a customer
+ * Voids/Archives a customer account instead of hard deleting (preserves ledger & historical sales).
  */
-export function deleteCustomer(
+export function voidCustomer(
   customerId: string,
+  voidReason: string = 'Customer account archived / voided',
+  voidedBy: string = 'Admin',
   currentCustomers: Customer[],
-  currentSales: Sale[],
   currentLedger: CustomerLedgerEntry[]
 ): {
   updatedCustomers: Customer[];
   updatedLedger: CustomerLedgerEntry[];
+  auditLogEntry?: SystemAuditLog;
 } {
-  const updatedCustomers = currentCustomers.filter(c => c.id !== customerId);
-  const updatedLedger = currentLedger.filter(e => e.customerId !== customerId);
+  const target = currentCustomers.find(c => c.id === customerId);
+  const now = new Date().toISOString();
+  const updatedCustomers = currentCustomers.map(c =>
+    c.id === customerId
+      ? { ...c, isVoided: true, voidedAt: now, voidedBy, voidReason, updatedAt: now }
+      : c
+  );
 
   saveStoredCustomers(updatedCustomers);
-  saveStoredCustomerLedger(updatedLedger);
+  const auditLogEntry = appendSystemAuditLog({
+    action: 'void',
+    entityType: 'customer',
+    entityId: customerId,
+    referenceNumber: customerId,
+    partyName: target?.name || customerId,
+    reason: voidReason,
+    performedBy: voidedBy,
+    summary: `Archived/Voided customer account "${target?.name || customerId}"`,
+  });
 
   return {
     updatedCustomers,
-    updatedLedger,
+    updatedLedger: currentLedger,
+    auditLogEntry,
   };
+}
+
+export function deleteCustomer(
+  customerId: string,
+  currentCustomers: Customer[],
+  currentSales: Sale[],
+  currentLedger: CustomerLedgerEntry[],
+  voidReason: string = 'Customer account archived / voided',
+  voidedBy: string = 'Admin'
+): {
+  updatedCustomers: Customer[];
+  updatedLedger: CustomerLedgerEntry[];
+  auditLogEntry?: SystemAuditLog;
+} {
+  return voidCustomer(customerId, voidReason, voidedBy, currentCustomers, currentLedger);
 }
 
 
@@ -2927,20 +3105,23 @@ export function calculateVendorBalance(
   const vNameNorm = normalizeEntityName(vendor?.businessName || vendorName);
   const cNameNorm = matchingCustomer ? normalizeEntityName(matchingCustomer.name) : vNameNorm;
 
-  // Check if an explicit opening balance entry exists in ledgerEntries (deduplicated)
+  // Check if an explicit opening balance entry exists in ledgerEntries (deduplicated, active non-voided)
   const vendorEntries = deduplicateVendorLedger(ledgerEntries).filter(e => 
-    (e.vendorId && matchedVendorIds.has(e.vendorId)) || 
-    (vNameNorm && e.vendorName && (normalizeEntityName(e.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(e.vendorName) === cNameNorm)))
+    !e.isVoided && !e.isReversal && (
+      (e.vendorId && matchedVendorIds.has(e.vendorId)) || 
+      (vNameNorm && e.vendorName && (normalizeEntityName(e.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(e.vendorName) === cNameNorm)))
+    )
   );
 
-  // Direct customer ledger entries for this counterparty (needed for return refund suppression & sales offset)
+  // Direct customer ledger entries for this counterparty (needed for return refund suppression & sales offset, active non-voided)
   const custEntries = deduplicateCustomerLedger(allCustLedger).filter(e => {
+    if (e.isVoided || e.isReversal) return false;
     if (e.customerId && matchedCustomerIds.has(e.customerId)) return true;
     const eCustNorm = normalizeEntityName(e.customerName);
     if (eCustNorm && (eCustNorm === vNameNorm || eCustNorm === cNameNorm)) return true;
     return false;
   });
-  const allCustReturns = getStoredCustomerReturns();
+  const allCustReturns = getStoredCustomerReturns().filter(r => !r.isVoided && !r.isReversal);
 
   let openEntryChosen: VendorLedgerEntry | null = null;
   let openEntryTime = -1;
@@ -2983,7 +3164,7 @@ export function calculateVendorBalance(
   }
 
   // Ensure historical/standalone vendor returns settled in cash/bank don't leave residual balance if pay entry was omitted
-  const allVendorReturns = getStoredVendorReturns();
+  const allVendorReturns = getStoredVendorReturns().filter(vr => !vr.isVoided && !vr.isReversal);
   for (const vr of allVendorReturns) {
     if ((vr.vendorId && matchedVendorIds.has(vr.vendorId)) || (vNameNorm && vr.vendorName && normalizeEntityName(vr.vendorName) === vNameNorm)) {
       const isCash = vr.settlementMethod === 'cash_refund' || vr.settlementMethod === 'bank_refund' || (vr as any).settlementMethod === 'cash';
@@ -3008,6 +3189,7 @@ export function calculateVendorBalance(
 
   // 1. Add purchases from vendor (Credit - increases what we owe)
   const vendorPurchases = purchases.filter(p => {
+    if (p.isVoided || p.isReversal) return false;
     if (p.vendorId && matchedVendorIds.has(p.vendorId)) return true;
     if (p.customerId && matchedCustomerIds.has(p.customerId)) return true;
     const pVendNorm = normalizeEntityName(p.vendorName);
@@ -3031,6 +3213,7 @@ export function calculateVendorBalance(
   // and add back any payments received on those sales (payments received restore what we owe or settle the offset)
   // Supports both isVendorSale and regular sales to the matched customer account
   const vendorSales = sales.filter(s => {
+    if (s.isVoided || s.isReversal) return false;
     if (s.vendorId && matchedVendorIds.has(s.vendorId)) return true;
     if (s.isVendorSale && s.customerId && (matchedVendorIds.has(s.customerId) || matchedCustomerIds.has(s.customerId))) return true;
     if (s.customerId && matchedCustomerIds.has(s.customerId)) return true;
@@ -3184,8 +3367,10 @@ export function getVendorFullLedger(
   }[] = [];
 
   const vEntries = deduplicateVendorLedger(ledgerEntries).filter(e => 
-    (e.vendorId && matchedVendorIds.has(e.vendorId)) || 
-    (vNameNorm && e.vendorName && (normalizeEntityName(e.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(e.vendorName) === cNameNorm)))
+    !e.isVoided && !e.isReversal && (
+      (e.vendorId && matchedVendorIds.has(e.vendorId)) || 
+      (vNameNorm && e.vendorName && (normalizeEntityName(e.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(e.vendorName) === cNameNorm)))
+    )
   );
 
   // 1. Opening Balance row
@@ -3220,9 +3405,11 @@ export function getVendorFullLedger(
 
   // 2. Purchases from Vendor (Increase what we owe -> Credit)
   const vPurchases = purchases.filter(p => 
-    (p.vendorId && matchedVendorIds.has(p.vendorId)) || 
-    (p.customerId && matchedCustomerIds.has(p.customerId)) ||
-    (vNameNorm && p.vendorName && (normalizeEntityName(p.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(p.vendorName) === cNameNorm)))
+    !p.isVoided && !p.isReversal && (
+      (p.vendorId && matchedVendorIds.has(p.vendorId)) || 
+      (p.customerId && matchedCustomerIds.has(p.customerId)) ||
+      (vNameNorm && p.vendorName && (normalizeEntityName(p.vendorName) === vNameNorm || (cNameNorm && normalizeEntityName(p.vendorName) === cNameNorm)))
+    )
   );
   for (const pur of vPurchases) {
     const itemsSummary = pur.items?.map(it => `${it.productName} (${it.quantity})`).join(', ') || '';
@@ -3266,12 +3453,13 @@ export function getVendorFullLedger(
 
   // Customer Ledger payments from this counterparty & Customer Returns (needed for suppression)
   const custEntries = deduplicateCustomerLedger(allCustLedger).filter(e => {
+    if (e.isVoided || e.isReversal) return false;
     if (e.customerId && matchedCustomerIds.has(e.customerId)) return true;
     const eCustNorm = normalizeEntityName(e.customerName);
     if (eCustNorm && (eCustNorm === vNameNorm || eCustNorm === cNameNorm)) return true;
     return false;
   });
-  const allCustReturnsForLedger = getStoredCustomerReturns();
+  const allCustReturnsForLedger = getStoredCustomerReturns().filter(r => !r.isVoided && !r.isReversal);
 
   // 3. Cash Entries, Adjustments & Purchase Entries (including pending 0-balance PO entries)
   const vEntriesWithoutOpen = vEntries.filter(e => e.type !== 'opening_balance');
@@ -3342,6 +3530,7 @@ export function getVendorFullLedger(
   // 4. Sales to this Counterparty / Vendor (Reduces what we owe -> Debit)
   // Both sales made via "Sale to Vendor" and sales to matched customer account
   const vSales = sales.filter(s => {
+    if (s.isVoided || s.isReversal) return false;
     if (s.vendorId && matchedVendorIds.has(s.vendorId)) return true;
     if (s.isVendorSale && s.customerId && (matchedVendorIds.has(s.customerId) || matchedCustomerIds.has(s.customerId))) return true;
     if (s.customerId && matchedCustomerIds.has(s.customerId)) return true;
@@ -3460,7 +3649,7 @@ export function getVendorFullLedger(
   }
 
   // 5.1. Ensure all Vendor Purchase Returns (Debit Notes & Cash Refunds) are properly represented
-  const allVendorReturns = getStoredVendorReturns();
+  const allVendorReturns = getStoredVendorReturns().filter(vr => !vr.isVoided && !vr.isReversal);
   const returnsForVendor = allVendorReturns.filter(vr => 
     (vr.vendorId && matchedVendorIds.has(vr.vendorId)) || 
     (vNameNorm && vr.vendorName && normalizeEntityName(vr.vendorName) === vNameNorm)
@@ -3771,15 +3960,20 @@ export function updateSaleAndUpdateAll(
 }
 
 /**
- * Deletes a sale and cleanly restores all inventory stock levels & ledger records
+ * Voids a sale invoice, restores all inventory stock & FIFO batches, voids linked ledger entries,
+ * creates cash reversal in Roznamcha (preserving historical closing), and logs to Audit Trail.
  */
-export function deleteSaleAndUpdateAll(
+export function voidSaleAndUpdateAll(
   saleId: string,
+  voidReason: string = 'Invoice voided & reversed',
+  voidedBy: string = 'Admin',
   currentProducts: Product[],
   currentSales: Sale[],
   currentCustomers: Customer[],
   currentVendors: Vendor[],
-  currentLedger: VendorLedgerEntry[]
+  currentLedger: VendorLedgerEntry[],
+  currentCustomerLedger?: CustomerLedgerEntry[],
+  currentCashBook?: CashBookEntry[]
 ): {
   updatedProducts: Product[];
   updatedSales: Sale[];
@@ -3787,9 +3981,16 @@ export function deleteSaleAndUpdateAll(
   updatedVendors: Vendor[];
   updatedLedger: VendorLedgerEntry[];
   updatedLedgerEntries: VendorLedgerEntry[];
+  updatedCustomerLedger: CustomerLedgerEntry[];
+  updatedCashBook: CashBookEntry[];
+  createdCashReversal?: CashBookEntry;
+  auditLogEntry?: SystemAuditLog;
 } {
-  const saleToDelete = currentSales.find(s => s.id === saleId);
-  if (!saleToDelete) {
+  const saleToVoid = currentSales.find(s => s.id === saleId);
+  const custLedgerList = currentCustomerLedger || getStoredCustomerLedger();
+  const cashBookList = currentCashBook || getStoredCashBookEntries();
+
+  if (!saleToVoid || saleToVoid.isVoided) {
     return {
       updatedProducts: currentProducts,
       updatedSales: currentSales,
@@ -3797,114 +3998,206 @@ export function deleteSaleAndUpdateAll(
       updatedVendors: currentVendors,
       updatedLedger: currentLedger,
       updatedLedgerEntries: currentLedger,
+      updatedCustomerLedger: custLedgerList,
+      updatedCashBook: cashBookList,
     };
   }
 
-  // 1. Restore product stock
+  const now = new Date().toISOString();
+  const restoredItemsSummary: string[] = [];
+
+  // 1. Restore product stock & FIFO batches
   const updatedProducts = currentProducts.map(prod => {
-    const saleItem = saleToDelete.items.find(it => it.productId === prod.id);
+    const saleItem = saleToVoid.items.find(it => it.productId === prod.id);
     if (!saleItem) return prod;
 
-    const returnQty = saleItem.quantity || 1;
+    const returnQty = Math.max(0, (saleItem.quantity || 0) - (saleItem.returnedQuantity || 0));
     const currentStock = prod.stockQuantity || 0;
     const newStock = currentStock + returnQty;
+    if (returnQty > 0) {
+      restoredItemsSummary.push(`${prod.name} +${returnQty}`);
+    }
 
-    saveStockLog({
-      id: `log-${Date.now()}-${prod.id}`,
-      productId: prod.id,
-      productName: prod.name,
-      internalId: prod.internalId,
-      brandName: prod.brandName,
-      typeName: prod.typeName,
-      unit: prod.unit,
-      change: returnQty,
-      previousStock: currentStock,
-      newStock,
-      reason: 'Adjustment',
-      movementType: 'delete_rollback',
-      referenceId: saleToDelete.id,
-      referenceNumber: saleToDelete.id,
-      entityName: saleToDelete.customerName || 'Customer',
-      unitRate: Number(saleItem.unitPrice) || 0,
-      totalMovementValue: Math.round(returnQty * (Number(saleItem.unitPrice) || 0)),
-      locationName: prod.locationName,
-      cabinNumber: prod.cabinNumber,
-      timestamp: new Date().toISOString(),
-      notes: `Restored stock from deleted sale ${saleToDelete.id} (Qty: +${returnQty})`,
-    });
-
-    let updatedBatches = [...(prod.costBatches || [])];
-    if (saleItem.batchesUsed && saleItem.batchesUsed.length > 0) {
-      for (const used of saleItem.batchesUsed) {
-        updatedBatches = updatedBatches.map(b => {
-          if (b.id === used.batchId) {
-            return {
-              ...b,
-              remainingQuantity: (b.remainingQuantity || 0) + used.quantity,
-            };
-          }
-          return b;
-        });
-      }
-    } else if (updatedBatches.length > 0) {
-      updatedBatches = updatedBatches.map((b, idx) => {
-        if (idx === 0) {
-          return {
-            ...b,
-            remainingQuantity: (b.remainingQuantity || 0) + returnQty,
-          };
-        }
-        return b;
+    if (returnQty > 0) {
+      saveStockLog({
+        id: `log-void-${Date.now()}-${prod.id}`,
+        productId: prod.id,
+        productName: prod.name,
+        internalId: prod.internalId,
+        brandName: prod.brandName,
+        typeName: prod.typeName,
+        unit: prod.unit,
+        change: returnQty,
+        previousStock: currentStock,
+        newStock,
+        reason: 'Void / Reversal',
+        movementType: 'void_reversal',
+        referenceId: saleToVoid.id,
+        referenceNumber: saleToVoid.id,
+        entityName: saleToVoid.customerName || 'Customer',
+        unitRate: Number(saleItem.unitPrice) || 0,
+        totalMovementValue: Math.round(returnQty * (Number(saleItem.unitPrice) || 0)),
+        locationName: prod.locationName,
+        cabinNumber: prod.cabinNumber,
+        timestamp: now,
+        notes: `Void & Reverse Sale ${saleToVoid.id} (Qty: +${returnQty}) • Reason: ${voidReason}`,
       });
     }
 
-    const activeFifoCost = getActiveFifoCost({
-      costBatches: updatedBatches,
-      costPrice: prod.costPrice,
-    });
-
-    const pricingSettings = getStoredPricingSettings();
-    const nextSellingPrices = prod.sellingPrices;
+    let updatedBatches = [...(prod.costBatches || [])];
+    if (returnQty > 0) {
+      if (saleItem.batchesUsed && saleItem.batchesUsed.length > 0) {
+        let toRestore = returnQty;
+        for (const used of saleItem.batchesUsed) {
+          if (toRestore <= 0) break;
+          const restoreChunk = Math.min(toRestore, used.quantity);
+          updatedBatches = updatedBatches.map(b =>
+            b.id === used.batchId ? { ...b, remainingQuantity: (b.remainingQuantity || 0) + restoreChunk } : b
+          );
+          toRestore -= restoreChunk;
+        }
+      } else if (updatedBatches.length > 0) {
+        updatedBatches = updatedBatches.map((b, idx) =>
+          idx === 0 ? { ...b, remainingQuantity: (b.remainingQuantity || 0) + returnQty } : b
+        );
+      }
+    }
 
     return {
       ...prod,
       stockQuantity: newStock,
-      costPrice: prod.costPrice,
-      sellingPrices: nextSellingPrices,
       costBatches: updatedBatches,
-      updatedAt: new Date().toISOString(),
+      updatedAt: now,
     };
   });
 
-  // 2. Remove sale from sales list
-  const updatedSales = currentSales.filter(s => s.id !== saleId);
+  // 2. Calculate direct ledger entries referencing this sale so we know exact checkout cash vs ledger recovery cash
+  const directCustPaid = custLedgerList
+    .filter(
+      ce =>
+        !ce.isVoided &&
+        !ce.isReversal &&
+        (ce.referenceId === saleId || ce.billNumber === saleId) &&
+        (ce.type === 'payment_received' || (ce.type as string) === 'credit') &&
+        !ce.id?.startsWith('cleg-pay-') &&
+        !ce.id?.startsWith('CLE-CR-') &&
+        !ce.id?.startsWith('CLE-VR-')
+    )
+    .reduce((acc, ce) => addFinancial(acc, Number(ce.amount ?? ce.credit ?? 0)), 0);
 
-  // 3. Update customer total purchases
+  const directVendPaid = currentLedger
+    .filter(
+      ve =>
+        !ve.isVoided &&
+        !ve.isReversal &&
+        (ve.referenceId === saleId || ve.billNumber === saleId) &&
+        (ve.type === 'cash_received' || (ve.type as string) === 'credit') &&
+        !ve.id?.startsWith('VLE-CR-') &&
+        !ve.id?.startsWith('VLE-VR-')
+    )
+    .reduce((acc, ve) => addFinancial(acc, Number(ve.amount ?? ve.credit ?? 0)), 0);
+
+  const totalCashPaidOnSale = Math.max(0, subtractFinancial(saleToVoid.amountReceived || 0, saleToVoid.changeGiven || 0));
+  // Mark linked ledger rows voided and reverse full cash paid on this sale via Roznamcha void_reversal
+  const updatedLedger = currentLedger.map(e =>
+    (e.referenceId === saleId || e.billNumber === saleId) && !e.isVoided
+      ? { ...e, isVoided: true, voidedAt: now, voidedBy, voidReason: `Invoice ${saleId} voided: ${voidReason}`, updatedAt: now }
+      : e
+  );
+  const updatedCustomerLedger = custLedgerList.map(e =>
+    (e.referenceId === saleId || e.billNumber === saleId) && !e.isVoided
+      ? { ...e, isVoided: true, voidedAt: now, voidedBy, voidReason: `Invoice ${saleId} voided: ${voidReason}`, updatedAt: now }
+      : e
+  );
+
+  // Reverse any standalone cash paid (checkout + linked ledger payments that weren't separately voided)
+  const cashToReverse = roundCurrency(Math.max(totalCashPaidOnSale, addFinancial(directCustPaid, directVendPaid)));
+  let updatedCashBook = [...cashBookList];
+  let createdCashReversal: CashBookEntry | undefined;
+  const revCashId = `CBR-REV-SALE-${saleId}-${Date.now()}`;
+
+  if (cashToReverse > 0) {
+    const ch = resolveChannelFromMethodLocal(saleToVoid.paymentMethod);
+    createdCashReversal = {
+      id: revCashId,
+      entryNumber: getNextCashBookNumber(updatedCashBook),
+      date: now,
+      entryType: 'void_reversal',
+      classification: 'void_reversal',
+      affectsProfit: false,
+      direction: 'out',
+      amount: cashToReverse,
+      channel: ch,
+      paymentMethod: (saleToVoid.paymentMethod && saleToVoid.paymentMethod.toLowerCase() !== 'credit' ? saleToVoid.paymentMethod : 'Cash') as any,
+      partyName: saleToVoid.customerName || 'Walk-in Customer',
+      sourceEntityType: 'sale',
+      sourceEntityId: saleId,
+      reversesId: saleId,
+      isReversal: true,
+      voidReason,
+      title: `Void Sale Invoice #${saleId}`,
+      notes: `Reversed cash receipt (₨ ${cashToReverse.toLocaleString()}) • Reason: ${voidReason}`,
+      createdBy: voidedBy,
+      createdAt: now,
+      updatedAt: now,
+    };
+    updatedCashBook = [createdCashReversal, ...updatedCashBook];
+    saveStoredCashBookEntries(updatedCashBook);
+  }
+
+  // 3. Mark sale as voided (NEVER remove it!)
+  const updatedSales = currentSales.map(s =>
+    s.id === saleId
+      ? {
+          ...s,
+          isVoided: true,
+          voidedAt: now,
+          voidedBy,
+          voidReason,
+          reversedById: createdCashReversal?.id || `VOID-${saleId}`,
+          updatedAt: now,
+        }
+      : s
+  );
+
+  // 4. Adjust customer cumulative totalPurchases
   const updatedCustomers = currentCustomers.map(cust => {
-    const isTarget = (saleToDelete.customerId && cust.id === saleToDelete.customerId) ||
-      (saleToDelete.customerName && cust.name.toLowerCase() === saleToDelete.customerName.toLowerCase());
+    const isTarget =
+      (saleToVoid.customerId && cust.id === saleToVoid.customerId) ||
+      (saleToVoid.customerName && cust.name.toLowerCase() === saleToVoid.customerName.toLowerCase());
     if (isTarget) {
       return {
         ...cust,
-        totalPurchases: Math.max(0, (cust.totalPurchases || 0) - saleToDelete.totalAmount),
-        updatedAt: new Date().toISOString(),
+        totalPurchases: Math.max(0, (cust.totalPurchases || 0) - saleToVoid.totalAmount),
+        updatedAt: now,
       };
     }
     return cust;
   });
 
-  // 4. Remove any ledger entries linked to this sale (both vendor and customer ledgers)
-  const updatedLedger = currentLedger.filter(e => e.referenceId !== saleId && e.billNumber !== saleId);
-  const currentCustLedger = getStoredCustomerLedger();
-  const updatedCustLedger = currentCustLedger.filter(e => e.referenceId !== saleId && e.billNumber !== saleId);
-  saveStoredCustomerLedger(updatedCustLedger);
-
-  // Persist all
   saveStoredProducts(updatedProducts);
   saveStoredSales(updatedSales);
   saveStoredCustomers(updatedCustomers);
   saveStoredVendors(currentVendors);
   saveStoredVendorLedger(updatedLedger);
+  saveStoredCustomerLedger(updatedCustomerLedger);
+
+  const auditLogEntry = appendSystemAuditLog({
+    action: 'void',
+    entityType: 'sale',
+    entityId: saleId,
+    referenceNumber: saleId,
+    partyName: saleToVoid.customerName || 'Walk-in Customer',
+    amount: saleToVoid.totalAmount,
+    cashImpact: createdCashReversal ? -cashToReverse : 0,
+    drawerImpact: createdCashReversal && createdCashReversal.channel === 'cash_drawer' ? -cashToReverse : 0,
+    bankImpact: createdCashReversal && createdCashReversal.channel === 'bank' ? -cashToReverse : 0,
+    stockImpactSummary: restoredItemsSummary.join(', ') || 'No stock change',
+    reason: voidReason,
+    reversalId: createdCashReversal?.id,
+    performedBy: voidedBy,
+    summary: `Voided Sale ${saleId} (₨ ${saleToVoid.totalAmount.toLocaleString()}) • Cash Reversed: ₨ ${cashToReverse.toLocaleString()}`,
+  });
 
   return {
     updatedProducts,
@@ -3913,7 +4206,33 @@ export function deleteSaleAndUpdateAll(
     updatedVendors: currentVendors,
     updatedLedger,
     updatedLedgerEntries: updatedLedger,
+    updatedCustomerLedger,
+    updatedCashBook,
+    createdCashReversal,
+    auditLogEntry,
   };
+}
+
+export function deleteSaleAndUpdateAll(
+  saleId: string,
+  currentProducts: Product[],
+  currentSales: Sale[],
+  currentCustomers: Customer[],
+  currentVendors: Vendor[],
+  currentLedger: VendorLedgerEntry[],
+  voidReason: string = 'Sale invoice voided & reversed',
+  voidedBy: string = 'Admin'
+) {
+  return voidSaleAndUpdateAll(
+    saleId,
+    voidReason,
+    voidedBy,
+    currentProducts,
+    currentSales,
+    currentCustomers,
+    currentVendors,
+    currentLedger
+  );
 }
 
 /**
@@ -3981,9 +4300,16 @@ export function updateCashEntry(
  */
 export function deleteCashEntry(
   entryId: string,
-  currentLedger: VendorLedgerEntry[]
+  currentLedger: VendorLedgerEntry[],
+  voidReason: string = 'Voided vendor ledger entry',
+  voidedBy: string = 'Admin'
 ): VendorLedgerEntry[] {
-  const updatedLedger = currentLedger.filter(e => e.id !== entryId);
+  const now = new Date().toISOString();
+  const updatedLedger = currentLedger.map(e =>
+    e.id === entryId && !e.isVoided
+      ? { ...e, isVoided: true, voidedAt: now, voidedBy, voidReason, updatedAt: now }
+      : e
+  );
   saveStoredVendorLedger(updatedLedger);
   return updatedLedger;
 }
@@ -4089,26 +4415,43 @@ export function updateCashEntryAndUpdateAll(
   };
 }
 
-export function deleteCashEntryAndUpdateAll(
+export function voidVendorLedgerEntryAndReverse(
   entryId: string,
+  voidReason: string = 'Voided vendor payment / ledger entry',
+  voidedBy: string = 'Admin',
   currentLedger: VendorLedgerEntry[],
   currentVendors: Vendor[],
   currentPurchases?: Purchase[],
-  currentSales?: Sale[]
+  currentSales?: Sale[],
+  currentCashBook?: CashBookEntry[]
 ): {
   updatedLedgerEntries: VendorLedgerEntry[];
   updatedVendors: Vendor[];
   updatedPurchases?: Purchase[];
   updatedSales?: Sale[];
+  updatedCashBook: CashBookEntry[];
+  createdCashReversal?: CashBookEntry;
+  auditLogEntry?: SystemAuditLog;
 } {
   const existing = currentLedger.find(e => e.id === entryId);
-  const updatedLedger = deleteCashEntry(entryId, currentLedger);
+  const cashBookList = currentCashBook || getStoredCashBookEntries();
+  if (!existing || existing.isVoided) {
+    return {
+      updatedLedgerEntries: currentLedger,
+      updatedVendors: currentVendors,
+      updatedPurchases: currentPurchases,
+      updatedSales: currentSales,
+      updatedCashBook: cashBookList,
+    };
+  }
+
+  const now = new Date().toISOString();
   const purchaseList = currentPurchases || getStoredPurchases();
   let updatedPurchases = [...purchaseList];
   const salesList = currentSales || getStoredSales();
   let updatedSales = [...salesList];
 
-  if (existing && existing.type === 'cash_sent' && existing.referenceId) {
+  if (existing.type === 'cash_sent' && existing.referenceId) {
     const payAmount = Number(existing.debit ?? existing.amount ?? 0);
     let purChanged = false;
     updatedPurchases = updatedPurchases.map(p => {
@@ -4123,7 +4466,7 @@ export function deleteCashEntryAndUpdateAll(
           balanceDue: newBalance,
           netBalanceDue: newBalance,
           paymentStatus: newBalance <= 0 ? ('paid' as const) : (reversedPaid > 0 ? ('partial' as const) : ('unpaid' as const)),
-          updatedAt: new Date().toISOString(),
+          updatedAt: now,
         };
       }
       return p;
@@ -4133,7 +4476,7 @@ export function deleteCashEntryAndUpdateAll(
     }
   }
 
-  if (existing && existing.type === 'cash_received' && existing.referenceId) {
+  if (existing.type === 'cash_received' && existing.referenceId) {
     const payAmount = Number(existing.credit ?? existing.amount ?? 0);
     let saleChanged = false;
     updatedSales = updatedSales.map(s => {
@@ -4150,7 +4493,7 @@ export function deleteCashEntryAndUpdateAll(
           paymentStatus: newBalance <= 0 ? ('paid' as const) : (reversedReceived > 0 ? ('partial' as const) : ('credit' as const)),
           paymentType: newBalance <= 0 ? ('cash' as const) : (reversedReceived > 0 ? ('partial' as const) : ('credit' as const)),
           paymentMethod: reversedReceived > 0 ? (s.paymentMethod && s.paymentMethod.toLowerCase() !== 'credit' ? s.paymentMethod : 'Cash') : 'Credit',
-          updatedAt: new Date().toISOString(),
+          updatedAt: now,
         };
       }
       return s;
@@ -4160,12 +4503,120 @@ export function deleteCashEntryAndUpdateAll(
     }
   }
 
+  const isSent = existing.type === 'cash_sent' || (existing.type as string) === 'debit';
+  const isRecv = existing.type === 'cash_received' || (existing.type as string) === 'credit';
+  const rawAmt = Number(existing.amount ?? (isSent ? existing.debit : existing.credit) ?? 0);
+  const revId = `VLE-REV-${existing.id}-${Date.now()}`;
+
+  const reversalEntry: VendorLedgerEntry = {
+    id: revId,
+    vendorId: existing.vendorId,
+    vendorName: existing.vendorName,
+    date: now,
+    type: 'adjustment',
+    entryCode: `VOID-${existing.entryCode || existing.id}`,
+    billNumber: existing.billNumber,
+    referenceId: existing.referenceId,
+    description: `REVERSAL of ${existing.entryCode || existing.id}: ${voidReason}`,
+    debit: isRecv ? rawAmt : 0,
+    credit: isSent ? rawAmt : 0,
+    amount: rawAmt,
+    paymentMethod: existing.paymentMethod,
+    receiptNumber: existing.receiptNumber,
+    isReversal: true,
+    reversesId: existing.id,
+    voidReason,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const updatedLedgerEntries = [
+    ...currentLedger.map(e =>
+      e.id === entryId
+        ? { ...e, isVoided: true, voidedAt: now, voidedBy, voidReason, reversedById: revId, updatedAt: now }
+        : e
+    ),
+    reversalEntry,
+  ];
+  saveStoredVendorLedger(updatedLedgerEntries);
+
+  let updatedCashBook = [...cashBookList];
+  let createdCashReversal: CashBookEntry | undefined;
+  const shouldReverseCash = (isSent || isRecv) && rawAmt > 0 && !existing.id?.startsWith('VLE-CR-') && !existing.id?.startsWith('VLE-VR-');
+  if (shouldReverseCash) {
+    const ch = resolveChannelFromMethodLocal(existing.paymentMethod);
+    createdCashReversal = {
+      id: `CBR-REV-VLE-${Date.now()}`,
+      entryNumber: getNextCashBookNumber(updatedCashBook),
+      date: now,
+      entryType: 'void_reversal',
+      classification: 'void_reversal',
+      affectsProfit: false,
+      direction: isSent ? 'in' : 'out', // Reversing cash sent returns cash IN; reversing cash received takes cash OUT
+      amount: rawAmt,
+      channel: ch,
+      paymentMethod: existing.paymentMethod || 'Cash',
+      partyName: existing.vendorName || 'Vendor',
+      sourceEntityType: 'vendor_ledger',
+      sourceEntityId: existing.id,
+      reversesId: existing.id,
+      isReversal: true,
+      voidReason,
+      title: `Void Supplier ${isSent ? 'Payback' : 'Receipt'} (${existing.entryCode || existing.id})`,
+      notes: `Reversed via Void & Reverse • Reason: ${voidReason}`,
+      createdBy: voidedBy,
+      createdAt: now,
+      updatedAt: now,
+    };
+    updatedCashBook = [createdCashReversal, ...updatedCashBook];
+    saveStoredCashBookEntries(updatedCashBook);
+  }
+
+  const auditLogEntry = appendSystemAuditLog({
+    action: 'void',
+    entityType: 'vendor_ledger',
+    entityId: existing.id,
+    referenceNumber: existing.billNumber || existing.receiptNumber || existing.id,
+    partyName: existing.vendorName,
+    amount: rawAmt,
+    cashImpact: createdCashReversal ? (createdCashReversal.direction === 'in' ? rawAmt : -rawAmt) : 0,
+    drawerImpact: createdCashReversal && createdCashReversal.channel === 'cash_drawer' ? (createdCashReversal.direction === 'in' ? rawAmt : -rawAmt) : 0,
+    bankImpact: createdCashReversal && createdCashReversal.channel === 'bank' ? (createdCashReversal.direction === 'in' ? rawAmt : -rawAmt) : 0,
+    reason: voidReason,
+    reversalId: revId,
+    performedBy: voidedBy,
+    summary: `Voided vendor ledger entry ${existing.entryCode || existing.id} (₨ ${rawAmt.toLocaleString()})`,
+  });
+
   return {
-    updatedLedgerEntries: updatedLedger,
+    updatedLedgerEntries,
     updatedVendors: currentVendors,
     updatedPurchases,
     updatedSales,
+    updatedCashBook,
+    createdCashReversal,
+    auditLogEntry,
   };
+}
+
+export function deleteCashEntryAndUpdateAll(
+  entryId: string,
+  currentLedger: VendorLedgerEntry[],
+  currentVendors: Vendor[],
+  currentPurchases?: Purchase[],
+  currentSales?: Sale[],
+  voidReason: string = 'Voided vendor ledger entry',
+  voidedBy: string = 'Admin'
+) {
+  return voidVendorLedgerEntryAndReverse(
+    entryId,
+    voidReason,
+    voidedBy,
+    currentLedger,
+    currentVendors,
+    currentPurchases,
+    currentSales
+  );
 }
 
 /**
@@ -4187,15 +4638,42 @@ export function saveOrUpdateVendor(
 }
 
 /**
- * Deletes a vendor
+ * Voids/Archives a vendor instead of hard deletion (preserves historical purchases & ledger).
  */
+export function voidVendor(
+  vendorId: string,
+  voidReason: string = 'Vendor account archived / voided',
+  voidedBy: string = 'Admin',
+  currentVendors: Vendor[]
+): { updatedVendors: Vendor[]; auditLogEntry?: SystemAuditLog } {
+  const target = currentVendors.find(v => v.id === vendorId);
+  const now = new Date().toISOString();
+  const updatedVendors = currentVendors.map(v =>
+    v.id === vendorId
+      ? { ...v, isVoided: true, voidedAt: now, voidedBy, voidReason, updatedAt: now }
+      : v
+  );
+  saveStoredVendors(updatedVendors);
+  const auditLogEntry = appendSystemAuditLog({
+    action: 'void',
+    entityType: 'vendor',
+    entityId: vendorId,
+    referenceNumber: vendorId,
+    partyName: target?.businessName || vendorId,
+    reason: voidReason,
+    performedBy: voidedBy,
+    summary: `Archived/Voided vendor "${target?.businessName || vendorId}"`,
+  });
+  return { updatedVendors, auditLogEntry };
+}
+
 export function deleteVendor(
   vendorId: string,
-  currentVendors: Vendor[]
+  currentVendors: Vendor[],
+  voidReason: string = 'Vendor account archived / voided',
+  voidedBy: string = 'Admin'
 ): Vendor[] {
-  const updated = currentVendors.filter(v => v.id !== vendorId);
-  saveStoredVendors(updated);
-  return updated;
+  return voidVendor(vendorId, voidReason, voidedBy, currentVendors).updatedVendors;
 }
 
 /**
@@ -4637,35 +5115,44 @@ export function updatePurchaseAndUpdateAll(
 /**
  * Deletes a purchase bill and reverts added inventory stock
  */
-export function deletePurchaseAndUpdateAll(
+export function voidPurchaseAndUpdateAll(
   purchaseId: string,
+  voidReason: string = 'Voided purchase bill',
+  voidedBy: string = 'Admin',
   currentProducts: Product[],
   currentPurchases: Purchase[],
   currentVendors: Vendor[],
-  currentLedger: VendorLedgerEntry[]
+  currentLedger: VendorLedgerEntry[],
+  currentCashBook?: CashBookEntry[]
 ): {
   updatedProducts: Product[];
   updatedPurchases: Purchase[];
   updatedVendors: Vendor[];
   updatedLedger: VendorLedgerEntry[];
   updatedLedgerEntries: VendorLedgerEntry[];
+  updatedCashBook: CashBookEntry[];
+  createdCashReversal?: CashBookEntry;
+  auditLogEntry?: SystemAuditLog;
 } {
-  const purchaseToDelete = currentPurchases.find(p => p.id === purchaseId);
-  if (!purchaseToDelete) {
+  const purchaseToVoid = currentPurchases.find(p => p.id === purchaseId);
+  const cashBookList = currentCashBook || getStoredCashBookEntries();
+  if (!purchaseToVoid || purchaseToVoid.isVoided) {
     return {
       updatedProducts: currentProducts,
       updatedPurchases: currentPurchases,
       updatedVendors: currentVendors,
       updatedLedger: currentLedger,
       updatedLedgerEntries: currentLedger,
+      updatedCashBook: cashBookList,
     };
   }
 
+  const now = new Date().toISOString();
   const pricingSettings = getStoredPricingSettings();
 
-  // 1. Revert product stock & remove batches
+  // 1. Revert product stock & remove batches from this purchase
   const updatedProducts = currentProducts.map(originalProd => {
-    const pItem = purchaseToDelete.items.find(it => it.productId === originalProd.id);
+    const pItem = purchaseToVoid.items.find(it => it.productId === originalProd.id);
     if (!pItem) return originalProd;
 
     const prod = ensureProductBatches(originalProd);
@@ -4673,11 +5160,10 @@ export function deletePurchaseAndUpdateAll(
     const currentStock = prod.stockQuantity || 0;
     const newStock = Math.max(0, currentStock - qtyToRemove);
 
-    // Remove this purchase's batches
     const updatedBatches = (prod.costBatches || []).filter(b => b.purchaseId !== purchaseId);
 
     saveStockLog({
-      id: `log-${Date.now()}-${prod.id}`,
+      id: `log-void-pur-${Date.now()}-${prod.id}`,
       productId: prod.id,
       productName: prod.name,
       internalId: prod.internalId,
@@ -4688,16 +5174,16 @@ export function deletePurchaseAndUpdateAll(
       previousStock: currentStock,
       newStock,
       reason: 'Adjustment',
-      movementType: 'delete_rollback',
-      referenceId: purchaseToDelete.id,
-      referenceNumber: purchaseToDelete.billNumber || purchaseToDelete.id,
-      entityName: purchaseToDelete.vendorName,
+      movementType: 'void_reversal',
+      referenceId: purchaseToVoid.id,
+      referenceNumber: purchaseToVoid.billNumber || purchaseToVoid.id,
+      entityName: purchaseToVoid.vendorName,
       unitRate: Number(pItem.unitPrice || 0),
       totalMovementValue: Math.round(qtyToRemove * Number(pItem.unitPrice || 0)),
       locationName: prod.locationName,
       cabinNumber: prod.cabinNumber,
-      timestamp: new Date().toISOString(),
-      notes: `Reverted stock from deleted purchase #${purchaseToDelete.billNumber || purchaseToDelete.id} (-${qtyToRemove})`,
+      timestamp: now,
+      notes: `VOIDED Purchase #${purchaseToVoid.billNumber || purchaseToVoid.id} (-${qtyToRemove}) • Reason: ${voidReason}`,
     });
 
     const activeFifoCost = getActiveFifoCost({
@@ -4706,7 +5192,6 @@ export function deletePurchaseAndUpdateAll(
     });
 
     let newCostPrice = prod.costPrice;
-    // If the costPrice was exactly the unitPrice of the deleted purchase, fallback to latest remaining batch cost or FIFO cost
     if (prod.costPrice === Number(pItem.unitPrice)) {
       const remainingWithStock = updatedBatches.filter(b => (b.remainingQuantity || 0) > 0);
       const latestRemaining = remainingWithStock[remainingWithStock.length - 1] || updatedBatches[updatedBatches.length - 1];
@@ -4727,37 +5212,80 @@ export function deletePurchaseAndUpdateAll(
       costPrice: newCostPrice,
       sellingPrices: nextSellingPrices,
       costBatches: updatedBatches,
-      updatedAt: new Date().toISOString(),
+      updatedAt: now,
     };
   });
 
-  // 2. Remove purchase
-  const updatedPurchases = currentPurchases.filter(p => p.id !== purchaseId);
+  // 2. Mark Purchase as voided (never remove)
+  const updatedPurchases = currentPurchases.map(p =>
+    p.id === purchaseId
+      ? { ...p, isVoided: true, voidedAt: now, voidedBy, voidReason, updatedAt: now }
+      : p
+  );
 
-  // 3. Remove linked ledger entries cleanly
-  const purBillNum = purchaseToDelete.billNumber?.trim().toLowerCase();
+  // 3. Void linked ledger entries
+  const purBillNum = purchaseToVoid.billNumber?.trim().toLowerCase();
   const purIdLower = purchaseId.trim().toLowerCase();
+  let linkedCashPaid = 0;
 
-  const updatedLedger = deduplicateVendorLedger(currentLedger).filter(e => {
-    if (e.referenceId && e.referenceId.trim().toLowerCase() === purIdLower) return false;
-    if (e.id === purchaseId || e.id === `CSH-PUR-${purchaseId}` || e.id.toLowerCase().includes(purIdLower)) return false;
-    if (purBillNum && e.billNumber && e.billNumber.trim().toLowerCase() === purBillNum) return false;
-    if (purBillNum && e.entryCode && e.entryCode.toLowerCase().includes(purBillNum)) return false;
-    return true;
+  const updatedLedger = deduplicateVendorLedger(currentLedger).map(e => {
+    const matchesRef = Boolean(e.referenceId && e.referenceId.trim().toLowerCase() === purIdLower);
+    const matchesId = e.id === purchaseId || e.id === `CSH-PUR-${purchaseId}` || e.id.toLowerCase().includes(purIdLower);
+    const matchesBill = Boolean(purBillNum && e.billNumber && e.billNumber.trim().toLowerCase() === purBillNum && e.vendorId === purchaseToVoid.vendorId);
+    if ((matchesRef || matchesId || matchesBill) && !e.isVoided) {
+      if (e.type === 'cash_sent' || (e.type as string) === 'debit') {
+        linkedCashPaid = addFinancial(linkedCashPaid, Number(e.debit ?? e.amount ?? 0));
+      }
+      return { ...e, isVoided: true, voidedAt: now, voidedBy, voidReason, updatedAt: now };
+    }
+    return e;
   });
 
-  // 4. Recalculate vendor balance and totalPurchases
+  // 4. Reverse cash outflow in Cash Book if any payment was made
+  const cashPaidToReverse = Math.max(Number(purchaseToVoid.amountPaid) || 0, linkedCashPaid);
+  let updatedCashBook = [...cashBookList];
+  let createdCashReversal: CashBookEntry | undefined;
+  if (cashPaidToReverse > 0) {
+    const ch = resolveChannelFromMethodLocal(purchaseToVoid.paymentMethod);
+    createdCashReversal = {
+      id: `CBR-REV-PUR-${Date.now()}`,
+      entryNumber: getNextCashBookNumber(updatedCashBook),
+      date: now,
+      entryType: 'void_reversal',
+      classification: 'void_reversal',
+      affectsProfit: false,
+      direction: 'in',
+      amount: cashPaidToReverse,
+      channel: ch,
+      paymentMethod: (purchaseToVoid.paymentMethod as any) || 'Cash',
+      partyName: purchaseToVoid.vendorName || 'Supplier',
+      sourceEntityType: 'purchase',
+      sourceEntityId: purchaseToVoid.id,
+      reversesId: purchaseToVoid.id,
+      isReversal: true,
+      voidReason,
+      title: `Void Purchase Bill #${purchaseToVoid.billNumber || purchaseToVoid.id}`,
+      notes: `Reversed purchase payment • Reason: ${voidReason}`,
+      createdBy: voidedBy,
+      createdAt: now,
+      updatedAt: now,
+    };
+    updatedCashBook = [createdCashReversal, ...updatedCashBook];
+    saveStoredCashBookEntries(updatedCashBook);
+  }
+
+  // 5. Recalculate vendor balance and active totalPurchases
   const updatedVendors = currentVendors.map(v => {
-    if (v.id === purchaseToDelete.vendorId) {
+    if (v.id === purchaseToVoid.vendorId) {
       const newBalance = calculateVendorBalance(v.id, currentVendors, updatedPurchases, [], updatedLedger);
       const newTotalPurchases = updatedPurchases
-        .filter(p => p.vendorId === v.id)
+        .filter(p => !p.isVoided && !p.isReversal && p.vendorId === v.id)
         .reduce((sum, p) => sum + (Number(p.totalAmount) || 0), 0);
       return {
         ...v,
         currentBalance: newBalance,
         totalPurchases: newTotalPurchases,
-        updatedAt: new Date().toISOString()
+        updatedAt: now,
       };
     }
     return v;
@@ -4768,13 +5296,44 @@ export function deletePurchaseAndUpdateAll(
   saveStoredVendors(updatedVendors);
   saveStoredVendorLedger(updatedLedger);
 
+  const auditLogEntry = appendSystemAuditLog({
+    action: 'void',
+    entityType: 'purchase',
+    entityId: purchaseToVoid.id,
+    referenceNumber: purchaseToVoid.billNumber || purchaseToVoid.id,
+    partyName: purchaseToVoid.vendorName,
+    amount: Number(purchaseToVoid.totalAmount) || 0,
+    cashImpact: createdCashReversal ? cashPaidToReverse : 0,
+    drawerImpact: createdCashReversal && createdCashReversal.channel === 'cash_drawer' ? cashPaidToReverse : 0,
+    bankImpact: createdCashReversal && createdCashReversal.channel === 'bank' ? cashPaidToReverse : 0,
+    reason: voidReason,
+    reversalId: createdCashReversal?.id,
+    performedBy: voidedBy,
+    summary: `Voided Purchase #${purchaseToVoid.billNumber || purchaseToVoid.id} (Total ₨ ${(purchaseToVoid.totalAmount || 0).toLocaleString()}, Cash Reversed ₨ ${cashPaidToReverse.toLocaleString()})`,
+  });
+
   return {
     updatedProducts,
     updatedPurchases,
     updatedVendors,
     updatedLedger,
     updatedLedgerEntries: updatedLedger,
+    updatedCashBook,
+    createdCashReversal,
+    auditLogEntry,
   };
+}
+
+export function deletePurchaseAndUpdateAll(
+  purchaseId: string,
+  currentProducts: Product[],
+  currentPurchases: Purchase[],
+  currentVendors: Vendor[],
+  currentLedger: VendorLedgerEntry[],
+  voidReason: string = 'Voided purchase bill',
+  voidedBy: string = 'Admin'
+) {
+  return voidPurchaseAndUpdateAll(purchaseId, voidReason, voidedBy, currentProducts, currentPurchases, currentVendors, currentLedger);
 }
 
 /**
@@ -5035,9 +5594,10 @@ export function syncSalesWithReturns(
   sales: Sale[],
   returns: CustomerReturn[]
 ): Sale[] {
+  const activeReturns = (returns || []).filter(r => !r.isVoided && !r.isReversal);
   return sales.map(sale => {
-    // Find all returns that reference this sale
-    const linkedReturns = returns.filter(r => isMatchingSaleId(sale, r.saleId));
+    // Find all active returns that reference this sale
+    const linkedReturns = activeReturns.filter(r => isMatchingSaleId(sale, r.saleId));
 
     if (linkedReturns.length === 0) {
       const cleanedItems = (sale.items || []).map(item => ({
@@ -5132,8 +5692,9 @@ export function syncPurchasesWithReturns(
   purchases: Purchase[],
   returns: VendorReturn[]
 ): Purchase[] {
+  const activeReturns = (returns || []).filter(r => !r.isVoided && !r.isReversal);
   return purchases.map(purchase => {
-    const linkedReturns = returns.filter(r => isMatchingPurchaseId(purchase, r.purchaseId, (r as any).billNumber));
+    const linkedReturns = activeReturns.filter(r => isMatchingPurchaseId(purchase, r.purchaseId, (r as any).billNumber));
 
     if (linkedReturns.length === 0) {
       const cleanedItems = (purchase.items || []).map(item => ({
@@ -5466,13 +6027,16 @@ export function recordCustomerReturnAndUpdateInventory(
 /**
  * Deletes a Customer Return, rolling back any inventory restocks and removing linked ledger credit entries.
  */
-export function deleteCustomerReturnAndUpdateAll(
+export function voidCustomerReturnAndUpdateAll(
   returnId: string,
+  voidReason: string = 'Voided customer return / credit note',
+  voidedBy: string = 'Admin',
   currentProducts: Product[],
   currentReturns: CustomerReturn[],
   currentCustomers: Customer[] = [],
   currentLedger: CustomerLedgerEntry[] = [],
-  currentSales: Sale[] = []
+  currentSales: Sale[] = [],
+  currentCashBook?: CashBookEntry[]
 ): {
   updatedProducts: Product[];
   updatedReturns: CustomerReturn[];
@@ -5480,37 +6044,31 @@ export function deleteCustomerReturnAndUpdateAll(
   updatedLedger: CustomerLedgerEntry[];
   updatedSales: Sale[];
   updatedVendorLedger?: VendorLedgerEntry[];
+  updatedCashBook: CashBookEntry[];
+  createdCashReversal?: CashBookEntry;
+  auditLogEntry?: SystemAuditLog;
 } {
-  const returnToDelete = currentReturns.find(r => r.id === returnId);
-  if (!returnToDelete) {
+  const returnToVoid = currentReturns.find(r => r.id === returnId);
+  const cashBookList = currentCashBook || getStoredCashBookEntries();
+  if (!returnToVoid || returnToVoid.isVoided) {
     const salesToSync = currentSales.length > 0 ? currentSales : getStoredSales();
     const updatedSales = syncSalesWithReturns(salesToSync, currentReturns);
-    
-    // Clean up linked vendor ledger entry if any
-    const currentVendorLedgerForDel = getStoredVendorLedger();
-    const updatedVendorLedgerForDel = currentVendorLedgerForDel.filter(e =>
-      e.referenceId !== returnId &&
-      e.id !== `VLE-CR-${returnId}` &&
-      e.id !== `VLE-CR-PAY-${returnId}`
-    );
-    saveStoredVendorLedger(updatedVendorLedgerForDel);
-
     return {
       updatedProducts: currentProducts,
       updatedReturns: currentReturns,
       updatedCustomers: currentCustomers,
       updatedLedger: currentLedger,
       updatedSales,
-      updatedVendorLedger: updatedVendorLedgerForDel,
+      updatedCashBook: cashBookList,
     };
   }
 
   const stockLogs = getStoredStockLogs();
   const now = new Date().toISOString();
 
-  // Revert Restocked quantities
+  // 1. Revert Restocked quantities
   const updatedProducts = currentProducts.map(prod => {
-    const returnItemsForProd = returnToDelete.items.filter(it => it.productId === prod.id && it.condition === 'restock');
+    const returnItemsForProd = returnToVoid.items.filter(it => it.productId === prod.id && it.condition === 'restock');
     if (returnItemsForProd.length === 0) return prod;
 
     const qtyToRevert = returnItemsForProd.reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
@@ -5520,7 +6078,7 @@ export function deleteCustomerReturnAndUpdateAll(
     const newStock = Math.max(0, previousStock - qtyToRevert);
 
     stockLogs.unshift({
-      id: `log-cr-del-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+      id: `log-cr-void-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
       productId: prod.id,
       productName: prod.name,
       internalId: prod.internalId,
@@ -5531,16 +6089,16 @@ export function deleteCustomerReturnAndUpdateAll(
       previousStock,
       newStock,
       reason: 'Damage / Return',
-      movementType: 'delete_rollback',
-      referenceId: returnToDelete.id,
-      referenceNumber: returnToDelete.returnNumber,
-      entityName: returnToDelete.customerName,
+      movementType: 'void_reversal',
+      referenceId: returnToVoid.id,
+      referenceNumber: returnToVoid.returnNumber,
+      entityName: returnToVoid.customerName,
       unitRate: returnItemsForProd[0]?.returnRate || 0,
       totalMovementValue: Math.round(qtyToRevert * (returnItemsForProd[0]?.returnRate || 0)),
       locationName: prod.locationName,
       cabinNumber: prod.cabinNumber,
       timestamp: now,
-      notes: `Reverted restock from deleted Customer Return #${returnToDelete.returnNumber} (-${qtyToRevert})`,
+      notes: `VOIDED Customer Return #${returnToVoid.returnNumber} (-${qtyToRevert}) • Reason: ${voidReason}`,
     });
 
     return {
@@ -5550,29 +6108,89 @@ export function deleteCustomerReturnAndUpdateAll(
     };
   });
 
-  const updatedReturns = currentReturns.filter(r => r.id !== returnId);
-  const updatedLedger = currentLedger.filter(e => 
-    e.referenceId !== returnId && 
-    e.billNumber !== returnToDelete.returnNumber &&
-    e.id !== `CLE-CR-${returnId}` &&
-    e.id !== `CLE-CR-PAY-${returnId}`
+  // 2. Mark return as voided
+  const updatedReturns = currentReturns.map(r =>
+    r.id === returnId
+      ? { ...r, isVoided: true, voidedAt: now, voidedBy, voidReason, updatedAt: now }
+      : r
   );
 
-  // Restore customer total purchases
+  // 3. Mark linked Customer Ledger entries as voided
+  const updatedLedger = currentLedger.map(e => {
+    const matches =
+      e.referenceId === returnId ||
+      e.billNumber === returnToVoid.returnNumber ||
+      e.id === `CLE-CR-${returnId}` ||
+      e.id === `CLE-CR-PAY-${returnId}`;
+    return matches && !e.isVoided
+      ? { ...e, isVoided: true, voidedAt: now, voidedBy, voidReason, updatedAt: now }
+      : e;
+  });
+
+  // 4. Restore customer totalPurchases
   const updatedCustomers = currentCustomers.map(cust => {
-    if (returnToDelete.customerId && cust.id === returnToDelete.customerId) {
+    if (returnToVoid.customerId && cust.id === returnToVoid.customerId) {
       return {
         ...cust,
-        totalPurchases: (cust.totalPurchases || 0) + (returnToDelete.totalRefundAmount || 0),
+        totalPurchases: (cust.totalPurchases || 0) + (returnToVoid.totalRefundAmount || 0),
         updatedAt: now,
       };
     }
     return cust;
   });
 
-  // Synchronize Sales Invoices
+  // 5. Re-sync sales with active returns
   const salesToSync = currentSales.length > 0 ? currentSales : getStoredSales();
   const updatedSales = syncSalesWithReturns(salesToSync, updatedReturns);
+
+  // 6. Void linked vendor ledger entries if counterparty
+  const currentVendorLedger = getStoredVendorLedger();
+  const updatedVendorLedger = currentVendorLedger.map(e => {
+    const matches =
+      e.referenceId === returnId ||
+      e.billNumber === returnToVoid.returnNumber ||
+      e.id === `VLE-CR-${returnId}` ||
+      e.id === `VLE-CR-PAY-${returnId}`;
+    return matches && !e.isVoided
+      ? { ...e, isVoided: true, voidedAt: now, voidedBy, voidReason, updatedAt: now }
+      : e;
+  });
+
+  // 7. Reverse cash refund in Cash Book if cash/bank refund had actually occurred
+  const isCashRefund = isCustomerReturnCashSettledMethod(returnToVoid.refundMethod) &&
+    !isUnpaidCreditSaleForReturn(returnToVoid, salesToSync, currentLedger, currentVendorLedger);
+  const refundAmt = Number(returnToVoid.totalRefundAmount) || 0;
+  let updatedCashBook = [...cashBookList];
+  let createdCashReversal: CashBookEntry | undefined;
+
+  if (isCashRefund && refundAmt > 0) {
+    const ch: CashChannel = returnToVoid.refundMethod === 'bank_refund' ? 'bank' : 'cash_drawer';
+    createdCashReversal = {
+      id: `CBR-REV-CR-${Date.now()}`,
+      entryNumber: getNextCashBookNumber(updatedCashBook),
+      date: now,
+      entryType: 'void_reversal',
+      classification: 'void_reversal',
+      affectsProfit: false,
+      direction: 'in',
+      amount: refundAmt,
+      channel: ch,
+      paymentMethod: returnToVoid.refundMethod === 'bank_refund' ? 'Bank Transfer' : 'Cash',
+      partyName: returnToVoid.customerName || 'Customer',
+      sourceEntityType: 'customer_return',
+      sourceEntityId: returnToVoid.id,
+      reversesId: returnToVoid.id,
+      isReversal: true,
+      voidReason,
+      title: `Void Customer Return #${returnToVoid.returnNumber}`,
+      notes: `Reversed cash refund • Reason: ${voidReason}`,
+      createdBy: voidedBy,
+      createdAt: now,
+      updatedAt: now,
+    };
+    updatedCashBook = [createdCashReversal, ...updatedCashBook];
+    saveStoredCashBookEntries(updatedCashBook);
+  }
 
   saveStoredProducts(updatedProducts);
   saveStoredStockLogs(stockLogs);
@@ -5580,16 +6198,23 @@ export function deleteCustomerReturnAndUpdateAll(
   saveStoredCustomers(updatedCustomers);
   saveStoredCustomerLedger(updatedLedger);
   saveStoredSales(updatedSales);
+  saveStoredVendorLedger(updatedVendorLedger);
 
-  // Clean up linked vendor ledger entry if any
-  const currentVendorLedgerForDel = getStoredVendorLedger();
-  const updatedVendorLedgerForDel = currentVendorLedgerForDel.filter(e => 
-    e.referenceId !== returnId && 
-    e.billNumber !== returnToDelete.returnNumber && 
-    e.id !== `VLE-CR-${returnId}` &&
-    e.id !== `VLE-CR-PAY-${returnId}`
-  );
-  saveStoredVendorLedger(updatedVendorLedgerForDel);
+  const auditLogEntry = appendSystemAuditLog({
+    action: 'void',
+    entityType: 'customer_return',
+    entityId: returnToVoid.id,
+    referenceNumber: returnToVoid.returnNumber,
+    partyName: returnToVoid.customerName,
+    amount: refundAmt,
+    cashImpact: createdCashReversal ? refundAmt : 0,
+    drawerImpact: createdCashReversal && createdCashReversal.channel === 'cash_drawer' ? refundAmt : 0,
+    bankImpact: createdCashReversal && createdCashReversal.channel === 'bank' ? refundAmt : 0,
+    reason: voidReason,
+    reversalId: createdCashReversal?.id,
+    performedBy: voidedBy,
+    summary: `Voided Customer Return #${returnToVoid.returnNumber} (₨ ${refundAmt.toLocaleString()})`,
+  });
 
   return {
     updatedProducts,
@@ -5597,8 +6222,27 @@ export function deleteCustomerReturnAndUpdateAll(
     updatedCustomers,
     updatedLedger,
     updatedSales,
-    updatedVendorLedger: updatedVendorLedgerForDel,
+    updatedVendorLedger,
+    updatedCashBook,
+    createdCashReversal,
+    auditLogEntry,
   };
+}
+
+/**
+ * Legacy wrapper: performs Void-and-Reverse instead of hard delete.
+ */
+export function deleteCustomerReturnAndUpdateAll(
+  returnId: string,
+  currentProducts: Product[],
+  currentReturns: CustomerReturn[],
+  currentCustomers: Customer[] = [],
+  currentLedger: CustomerLedgerEntry[] = [],
+  currentSales: Sale[] = [],
+  voidReason: string = 'Voided customer return',
+  voidedBy: string = 'Admin'
+) {
+  return voidCustomerReturnAndUpdateAll(returnId, voidReason, voidedBy, currentProducts, currentReturns, currentCustomers, currentLedger, currentSales);
 }
 
 export function purgeOrphanedKhataReturnRefundEntries(
@@ -6024,13 +6668,16 @@ export function recordVendorReturnAndUpdateInventory(
 /**
  * Deletes a Vendor Return, adding back the returned product quantities to stock and removing linked ledger debit notes.
  */
-export function deleteVendorReturnAndUpdateAll(
+export function voidVendorReturnAndUpdateAll(
   returnId: string,
+  voidReason: string = 'Voided vendor return / debit note',
+  voidedBy: string = 'Admin',
   currentProducts: Product[],
   currentReturns: VendorReturn[],
   currentVendors: Vendor[] = [],
   currentLedger: VendorLedgerEntry[] = [],
-  currentPurchases: Purchase[] = []
+  currentPurchases: Purchase[] = [],
+  currentCashBook?: CashBookEntry[]
 ): {
   updatedProducts: Product[];
   updatedReturns: VendorReturn[];
@@ -6038,37 +6685,31 @@ export function deleteVendorReturnAndUpdateAll(
   updatedLedger: VendorLedgerEntry[];
   updatedPurchases: Purchase[];
   updatedCustomerLedger?: CustomerLedgerEntry[];
+  updatedCashBook: CashBookEntry[];
+  createdCashReversal?: CashBookEntry;
+  auditLogEntry?: SystemAuditLog;
 } {
-  const returnToDelete = currentReturns.find(r => r.id === returnId);
-  if (!returnToDelete) {
+  const returnToVoid = currentReturns.find(r => r.id === returnId);
+  const cashBookList = currentCashBook || getStoredCashBookEntries();
+  if (!returnToVoid || returnToVoid.isVoided) {
     const purchasesToSync = currentPurchases.length > 0 ? currentPurchases : getStoredPurchases();
     const updatedPurchases = syncPurchasesWithReturns(purchasesToSync, currentReturns);
-
-    // Clean up linked customer ledger entry if any
-    const currentCustLedgerForDel = getStoredCustomerLedger();
-    const updatedCustLedgerForDel = currentCustLedgerForDel.filter(e => 
-      e.referenceId !== returnId && 
-      e.id !== `CLE-VR-${returnId}` && 
-      e.id !== `CLE-VR-PAY-${returnId}`
-    );
-    saveStoredCustomerLedger(updatedCustLedgerForDel);
-
     return {
       updatedProducts: currentProducts,
       updatedReturns: currentReturns,
       updatedVendors: currentVendors,
       updatedLedger: currentLedger,
       updatedPurchases,
-      updatedCustomerLedger: updatedCustLedgerForDel,
+      updatedCashBook: cashBookList,
     };
   }
 
   const stockLogs = getStoredStockLogs();
   const now = new Date().toISOString();
 
-  // Revert deducted quantities
+  // 1. Restore deducted quantities to inventory
   const updatedProducts = currentProducts.map(prod => {
-    const returnItemsForProd = returnToDelete.items.filter(it => it.productId === prod.id);
+    const returnItemsForProd = returnToVoid.items.filter(it => it.productId === prod.id);
     if (returnItemsForProd.length === 0) return prod;
 
     const qtyToRevert = returnItemsForProd.reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
@@ -6078,7 +6719,7 @@ export function deleteVendorReturnAndUpdateAll(
     const newStock = previousStock + qtyToRevert;
 
     stockLogs.unshift({
-      id: `log-vr-del-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+      id: `log-vr-void-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
       productId: prod.id,
       productName: prod.name,
       internalId: prod.internalId,
@@ -6089,16 +6730,16 @@ export function deleteVendorReturnAndUpdateAll(
       previousStock,
       newStock,
       reason: 'Damage / Return',
-      movementType: 'delete_rollback',
-      referenceId: returnToDelete.id,
-      referenceNumber: returnToDelete.returnNumber,
-      entityName: returnToDelete.vendorName,
+      movementType: 'void_reversal',
+      referenceId: returnToVoid.id,
+      referenceNumber: returnToVoid.returnNumber,
+      entityName: returnToVoid.vendorName,
       unitRate: returnItemsForProd[0]?.unitCost || 0,
       totalMovementValue: Math.round(qtyToRevert * (returnItemsForProd[0]?.unitCost || 0)),
       locationName: prod.locationName,
       cabinNumber: prod.cabinNumber,
       timestamp: now,
-      notes: `Reverted stock from deleted Vendor Return #${returnToDelete.returnNumber} (+${qtyToRevert})`,
+      notes: `VOIDED Vendor Return #${returnToVoid.returnNumber} (+${qtyToRevert}) • Reason: ${voidReason}`,
     });
 
     return {
@@ -6108,17 +6749,76 @@ export function deleteVendorReturnAndUpdateAll(
     };
   });
 
-  const updatedReturns = currentReturns.filter(r => r.id !== returnId);
-  const updatedLedger = currentLedger.filter(e => 
-    e.referenceId !== returnId && 
-    e.billNumber !== returnToDelete.returnNumber &&
-    e.id !== `VLE-VR-${returnId}` &&
-    e.id !== `VLE-VR-PAY-${returnId}`
+  // 2. Mark return voided
+  const updatedReturns = currentReturns.map(r =>
+    r.id === returnId
+      ? { ...r, isVoided: true, voidedAt: now, voidedBy, voidReason, updatedAt: now }
+      : r
   );
 
-  // Synchronize Purchases
+  // 3. Void linked vendor ledger entries
+  const updatedLedger = currentLedger.map(e => {
+    const matches =
+      e.referenceId === returnId ||
+      e.billNumber === returnToVoid.returnNumber ||
+      e.id === `VLE-VR-${returnId}` ||
+      e.id === `VLE-VR-PAY-${returnId}`;
+    return matches && !e.isVoided
+      ? { ...e, isVoided: true, voidedAt: now, voidedBy, voidReason, updatedAt: now }
+      : e;
+  });
+
+  // 4. Sync purchases
   const purchasesToSync = currentPurchases.length > 0 ? currentPurchases : getStoredPurchases();
   const updatedPurchases = syncPurchasesWithReturns(purchasesToSync, updatedReturns);
+
+  // 5. Void linked customer ledger entries
+  const currentCustLedger = getStoredCustomerLedger();
+  const updatedCustLedger = currentCustLedger.map(e => {
+    const matches =
+      e.referenceId === returnId ||
+      e.billNumber === returnToVoid.returnNumber ||
+      e.id === `CLE-VR-${returnId}` ||
+      e.id === `CLE-VR-PAY-${returnId}`;
+    return matches && !e.isVoided
+      ? { ...e, isVoided: true, voidedAt: now, voidedBy, voidReason, updatedAt: now }
+      : e;
+  });
+
+  // 6. Reverse cash received from vendor if cash_refund / bank_refund
+  const isCashSettlement = returnToVoid.settlementMethod === 'cash_refund' || returnToVoid.settlementMethod === 'bank_refund';
+  const refundAmt = Number(returnToVoid.totalAmount) || 0;
+  let updatedCashBook = [...cashBookList];
+  let createdCashReversal: CashBookEntry | undefined;
+
+  if (isCashSettlement && refundAmt > 0) {
+    const ch: CashChannel = returnToVoid.settlementMethod === 'bank_refund' ? 'bank' : 'cash_drawer';
+    createdCashReversal = {
+      id: `CBR-REV-VR-${Date.now()}`,
+      entryNumber: getNextCashBookNumber(updatedCashBook),
+      date: now,
+      entryType: 'void_reversal',
+      classification: 'void_reversal',
+      affectsProfit: false,
+      direction: 'out',
+      amount: refundAmt,
+      channel: ch,
+      paymentMethod: returnToVoid.settlementMethod === 'bank_refund' ? 'Bank Transfer' : 'Cash',
+      partyName: returnToVoid.vendorName || 'Supplier',
+      sourceEntityType: 'vendor_return',
+      sourceEntityId: returnToVoid.id,
+      reversesId: returnToVoid.id,
+      isReversal: true,
+      voidReason,
+      title: `Void Vendor Return #${returnToVoid.returnNumber}`,
+      notes: `Reversed vendor refund received • Reason: ${voidReason}`,
+      createdBy: voidedBy,
+      createdAt: now,
+      updatedAt: now,
+    };
+    updatedCashBook = [createdCashReversal, ...updatedCashBook];
+    saveStoredCashBookEntries(updatedCashBook);
+  }
 
   saveStoredProducts(updatedProducts);
   saveStoredStockLogs(stockLogs);
@@ -6126,16 +6826,23 @@ export function deleteVendorReturnAndUpdateAll(
   saveStoredVendors(currentVendors);
   saveStoredVendorLedger(updatedLedger);
   saveStoredPurchases(updatedPurchases);
+  saveStoredCustomerLedger(updatedCustLedger);
 
-  // Clean up linked customer ledger entry if any
-  const currentCustLedgerForDel = getStoredCustomerLedger();
-  const updatedCustLedgerForDel = currentCustLedgerForDel.filter(e =>
-    e.referenceId !== returnId &&
-    e.billNumber !== returnToDelete.returnNumber &&
-    e.id !== `CLE-VR-${returnId}` &&
-    e.id !== `CLE-VR-PAY-${returnId}`
-  );
-  saveStoredCustomerLedger(updatedCustLedgerForDel);
+  const auditLogEntry = appendSystemAuditLog({
+    action: 'void',
+    entityType: 'vendor_return',
+    entityId: returnToVoid.id,
+    referenceNumber: returnToVoid.returnNumber,
+    partyName: returnToVoid.vendorName,
+    amount: refundAmt,
+    cashImpact: createdCashReversal ? -refundAmt : 0,
+    drawerImpact: createdCashReversal && createdCashReversal.channel === 'cash_drawer' ? -refundAmt : 0,
+    bankImpact: createdCashReversal && createdCashReversal.channel === 'bank' ? -refundAmt : 0,
+    reason: voidReason,
+    reversalId: createdCashReversal?.id,
+    performedBy: voidedBy,
+    summary: `Voided Vendor Return #${returnToVoid.returnNumber} (₨ ${refundAmt.toLocaleString()})`,
+  });
 
   return {
     updatedProducts,
@@ -6143,8 +6850,27 @@ export function deleteVendorReturnAndUpdateAll(
     updatedVendors: currentVendors,
     updatedLedger,
     updatedPurchases,
-    updatedCustomerLedger: updatedCustLedgerForDel,
+    updatedCustomerLedger: updatedCustLedger,
+    updatedCashBook,
+    createdCashReversal,
+    auditLogEntry,
   };
+}
+
+/**
+ * Legacy wrapper: performs Void-and-Reverse instead of hard delete.
+ */
+export function deleteVendorReturnAndUpdateAll(
+  returnId: string,
+  currentProducts: Product[],
+  currentReturns: VendorReturn[],
+  currentVendors: Vendor[] = [],
+  currentLedger: VendorLedgerEntry[] = [],
+  currentPurchases: Purchase[] = [],
+  voidReason: string = 'Voided vendor return',
+  voidedBy: string = 'Admin'
+) {
+  return voidVendorReturnAndUpdateAll(returnId, voidReason, voidedBy, currentProducts, currentReturns, currentVendors, currentLedger, currentPurchases);
 }
 
 // ----------------------------------------------------------------------------
@@ -6286,15 +7012,46 @@ export function renewQuotationValidity(
 }
 
 /**
- * Deletes a quotation without touching inventory stock.
+ * Voids a quotation without touching inventory stock (audit logged).
  */
-export function deleteQuotation(
+export function voidQuotation(
   quotationId: string,
+  voidReason: string = 'Voided quotation',
+  voidedBy: string = 'Admin',
   currentQuotations: Quotation[]
 ): Quotation[] {
-  const updated = currentQuotations.filter(q => q.id !== quotationId);
+  const now = new Date().toISOString();
+  const target = currentQuotations.find(q => q.id === quotationId);
+  const updated = currentQuotations.map(q =>
+    q.id === quotationId && !q.isVoided
+      ? { ...q, isVoided: true, voidedAt: now, voidedBy, voidReason, status: 'rejected' as QuotationStatus, updatedAt: now }
+      : q
+  );
   saveStoredQuotations(updated);
+  if (target && !target.isVoided) {
+    appendSystemAuditLog({
+      action: 'void',
+      entityType: 'quotation',
+      entityId: target.id,
+      referenceNumber: target.quotationNumber || target.id,
+      partyName: target.customerName,
+      amount: Number(target.totalAmount) || 0,
+      cashImpact: 0,
+      reason: voidReason,
+      performedBy: voidedBy,
+      summary: `Voided Quotation ${target.quotationNumber || target.id} (₨ ${(target.totalAmount || 0).toLocaleString()})`,
+    });
+  }
   return updated;
+}
+
+export function deleteQuotation(
+  quotationId: string,
+  currentQuotations: Quotation[],
+  voidReason: string = 'Voided quotation',
+  voidedBy: string = 'Admin'
+): Quotation[] {
+  return voidQuotation(quotationId, voidReason, voidedBy, currentQuotations);
 }
 
 // ----------------------------------------------------------------------------
@@ -6446,7 +7203,7 @@ export function syncPurchasesWithCompletedPOs(
   let updatedPurchases = [...purchases];
 
   for (const po of purchaseOrders) {
-    if (po.status !== 'completed' || po.isPendingBill) continue;
+    if (po.isVoided || po.status !== 'completed' || po.isPendingBill) continue;
 
     const purchaseId = `PUR-${po.id.replace(/^PO-/, '')}`;
     const existingIndex = updatedPurchases.findIndex(p =>
@@ -6897,14 +7654,17 @@ export function processPOCargoReceivingAndUpdateAll(
 /**
  * Deletes a Purchase Order and optionally rolls back physical stock if received.
  */
-export function deletePurchaseOrderAndUpdateAll(
+export function voidPurchaseOrderAndUpdateAll(
   poId: string,
+  voidReason: string = 'Voided purchase order',
+  voidedBy: string = 'Admin',
   currentPOs: PurchaseOrder[],
   currentProducts: Product[],
   currentVendors: Vendor[],
   currentLedger: VendorLedgerEntry[],
   rollbackStock: boolean = true,
-  currentPurchases?: Purchase[]
+  currentPurchases?: Purchase[],
+  currentCashBook?: CashBookEntry[]
 ): {
   updatedProducts: Product[];
   updatedPOs: PurchaseOrder[];
@@ -6912,27 +7672,33 @@ export function deletePurchaseOrderAndUpdateAll(
   updatedLedger: VendorLedgerEntry[];
   updatedLedgerEntries: VendorLedgerEntry[];
   updatedPurchases: Purchase[];
+  updatedCashBook: CashBookEntry[];
+  createdCashReversal?: CashBookEntry;
+  auditLogEntry?: SystemAuditLog;
 } {
-  const poToDelete = currentPOs.find(p => p.id === poId);
+  const poToVoid = currentPOs.find(p => p.id === poId);
   const allPurchases = currentPurchases && currentPurchases.length > 0 ? currentPurchases : getStoredPurchases();
+  const cashBookList = currentCashBook || getStoredCashBookEntries();
 
-  if (!poToDelete) {
+  if (!poToVoid || poToVoid.isVoided) {
     return {
       updatedProducts: currentProducts,
       updatedPOs: currentPOs,
       updatedVendors: currentVendors,
       updatedLedger: currentLedger,
       updatedLedgerEntries: currentLedger,
-      updatedPurchases: allPurchases
+      updatedPurchases: allPurchases,
+      updatedCashBook: cashBookList,
     };
   }
 
+  const now = new Date().toISOString();
   let updatedProducts = [...currentProducts];
 
   // Rollback stock if stock was physically received
-  if (rollbackStock && poToDelete.isStockReceived) {
+  if (rollbackStock && poToVoid.isStockReceived) {
     updatedProducts = currentProducts.map(prod => {
-      const item = poToDelete.items.find(it => it.productId === prod.id);
+      const item = poToVoid.items.find(it => it.productId === prod.id);
       if (!item) return prod;
 
       const recQty = Number(item.receivedQuantity) || 0;
@@ -6942,7 +7708,7 @@ export function deletePurchaseOrderAndUpdateAll(
       const newStock = Math.max(0, currentStock - recQty);
 
       saveStockLog({
-        id: `log-del-po-${Date.now()}-${prod.id}`,
+        id: `log-void-po-${Date.now()}-${prod.id}`,
         productId: prod.id,
         productName: prod.name,
         internalId: prod.internalId,
@@ -6953,78 +7719,139 @@ export function deletePurchaseOrderAndUpdateAll(
         previousStock: currentStock,
         newStock,
         reason: 'Adjustment',
-        movementType: 'delete_rollback',
-        referenceId: poToDelete.id,
-        referenceNumber: poToDelete.poNumber,
-        entityName: poToDelete.vendorName,
+        movementType: 'void_reversal',
+        referenceId: poToVoid.id,
+        referenceNumber: poToVoid.poNumber,
+        entityName: poToVoid.vendorName,
         unitRate: Number(item.landedUnitCost || item.actualUnitPrice || item.estimatedUnitPrice || 0),
         totalMovementValue: Math.round(recQty * Number(item.landedUnitCost || item.actualUnitPrice || item.estimatedUnitPrice || 0)),
         locationName: prod.locationName,
         cabinNumber: prod.cabinNumber,
-        timestamp: new Date().toISOString(),
-        notes: `Rollback stock from deleted PO ${poToDelete.poNumber} (-${recQty} ${prod.unit})`,
+        timestamp: now,
+        notes: `VOIDED PO ${poToVoid.poNumber} (-${recQty} ${prod.unit}) • Reason: ${voidReason}`,
       });
 
       return {
         ...prod,
         stockQuantity: newStock,
-        updatedAt: new Date().toISOString()
+        updatedAt: now,
       };
     });
   }
 
-  // Remove PO
-  const updatedPOs = currentPOs.filter(p => p.id !== poId);
-
-  const poNumLower = poToDelete.poNumber?.trim().toLowerCase();
-  const poIdLower = poId.trim().toLowerCase();
-
-  // Remove linked Purchase if any
-  const updatedPurchases = allPurchases.filter(p => 
-    p.poId !== poId && 
-    p.id !== `PUR-${poId}` && 
-    p.id !== `PUR-${poId.replace(/^PO-/, '')}` && 
-    p.id !== poId &&
-    !(poNumLower && p.poNumber && p.poNumber.trim().toLowerCase() === poNumLower)
+  // Mark PO as voided
+  const updatedPOs = currentPOs.map(p =>
+    p.id === poId
+      ? { ...p, isVoided: true, voidedAt: now, voidedBy, voidReason, status: 'cancelled' as PurchaseOrderStatus, updatedAt: now }
+      : p
   );
 
-  // Remove any ledger entries linked to this PO or its linked purchases
-  const updatedLedger = deduplicateVendorLedger(currentLedger).filter(e => {
-    if (e.referenceId && (
-      e.referenceId === poId || 
-      e.referenceId === `PUR-${poId}` || 
-      e.referenceId === `PUR-${poId.replace(/^PO-/, '')}` ||
-      e.referenceId.trim().toLowerCase() === poIdLower
-    )) return false;
-    if (e.id === `PUR-${poId}` || e.id === `CSH-PO-${poId}` || e.id === `CSH-PUR-${poId}` || e.id.toLowerCase().includes(poIdLower)) return false;
-    if (poNumLower && e.billNumber && e.billNumber.trim().toLowerCase() === poNumLower) return false;
-    if (poNumLower && e.entryCode && e.entryCode.toLowerCase().includes(poNumLower)) return false;
-    return true;
+  const poNumLower = poToVoid.poNumber?.trim().toLowerCase();
+  const poIdLower = poId.trim().toLowerCase();
+
+  // Void linked Purchases
+  const updatedPurchases = allPurchases.map(p => {
+    const matches =
+      p.poId === poId ||
+      p.id === `PUR-${poId}` ||
+      p.id === `PUR-${poId.replace(/^PO-/, '')}` ||
+      p.id === poId ||
+      Boolean(poNumLower && p.poNumber && p.poNumber.trim().toLowerCase() === poNumLower);
+    return matches && !p.isVoided
+      ? { ...p, isVoided: true, voidedAt: now, voidedBy, voidReason, updatedAt: now }
+      : p;
   });
 
-  // Recalculate vendor balance and totalPurchases
+  // Void linked Vendor Ledger entries
+  let linkedCashPaid = 0;
+  const updatedLedger = deduplicateVendorLedger(currentLedger).map(e => {
+    const matchesRef = Boolean(e.referenceId && (
+      e.referenceId === poId ||
+      e.referenceId === `PUR-${poId}` ||
+      e.referenceId === `PUR-${poId.replace(/^PO-/, '')}` ||
+      e.referenceId.trim().toLowerCase() === poIdLower
+    ));
+    const matchesId = e.id === `PUR-${poId}` || e.id === `CSH-PO-${poId}` || e.id === `CSH-PUR-${poId}` || e.id.toLowerCase().includes(poIdLower);
+    const matchesBill = Boolean(poNumLower && ((e.billNumber && e.billNumber.trim().toLowerCase() === poNumLower) || (e.entryCode && e.entryCode.toLowerCase().includes(poNumLower))) && e.vendorId === poToVoid.vendorId);
+    if ((matchesRef || matchesId || matchesBill) && !e.isVoided) {
+      if (e.type === 'cash_sent' || (e.type as string) === 'debit') {
+        linkedCashPaid = addFinancial(linkedCashPaid, Number(e.debit ?? e.amount ?? 0));
+      }
+      return { ...e, isVoided: true, voidedAt: now, voidedBy, voidReason, updatedAt: now };
+    }
+    return e;
+  });
+
+  // Reverse cash paid if any spot payment was made
+  const cashPaidToReverse = Math.max(Number(poToVoid.amountPaid) || 0, linkedCashPaid);
+  let updatedCashBook = [...cashBookList];
+  let createdCashReversal: CashBookEntry | undefined;
+  if (cashPaidToReverse > 0) {
+    createdCashReversal = {
+      id: `CBR-REV-PO-${Date.now()}`,
+      entryNumber: getNextCashBookNumber(updatedCashBook),
+      date: now,
+      entryType: 'void_reversal',
+      classification: 'void_reversal',
+      affectsProfit: false,
+      direction: 'in',
+      amount: cashPaidToReverse,
+      channel: 'cash_drawer',
+      paymentMethod: 'Cash',
+      partyName: poToVoid.vendorName || 'Supplier',
+      sourceEntityType: 'purchase_order',
+      sourceEntityId: poToVoid.id,
+      reversesId: poToVoid.id,
+      isReversal: true,
+      voidReason,
+      title: `Void Purchase Order ${poToVoid.poNumber}`,
+      notes: `Reversed PO spot payment • Reason: ${voidReason}`,
+      createdBy: voidedBy,
+      createdAt: now,
+      updatedAt: now,
+    };
+    updatedCashBook = [createdCashReversal, ...updatedCashBook];
+    saveStoredCashBookEntries(updatedCashBook);
+  }
+
+  // Recalculate vendor balance and active totalPurchases
   const updatedVendors = currentVendors.map(v => {
-    if (v.id === poToDelete.vendorId) {
+    if (v.id === poToVoid.vendorId) {
       const newBalance = calculateVendorBalance(v.id, currentVendors, updatedPurchases, [], updatedLedger);
       const newTotalPurchases = updatedPurchases
-        .filter(p => p.vendorId === v.id)
+        .filter(p => !p.isVoided && !p.isReversal && p.vendorId === v.id)
         .reduce((sum, p) => sum + (Number(p.totalAmount) || 0), 0);
       return {
         ...v,
         currentBalance: newBalance,
         totalPurchases: newTotalPurchases,
-        updatedAt: new Date().toISOString()
+        updatedAt: now,
       };
     }
     return v;
   });
 
-  // Persist
   saveStoredProducts(updatedProducts);
   saveStoredPurchaseOrders(updatedPOs);
   saveStoredVendors(updatedVendors);
   saveStoredVendorLedger(updatedLedger);
   saveStoredPurchases(updatedPurchases);
+
+  const auditLogEntry = appendSystemAuditLog({
+    action: 'void',
+    entityType: 'purchase_order',
+    entityId: poToVoid.id,
+    referenceNumber: poToVoid.poNumber,
+    partyName: poToVoid.vendorName,
+    amount: Number(poToVoid.totalLandedCost) || 0,
+    cashImpact: createdCashReversal ? cashPaidToReverse : 0,
+    drawerImpact: createdCashReversal ? cashPaidToReverse : 0,
+    bankImpact: 0,
+    reason: voidReason,
+    reversalId: createdCashReversal?.id,
+    performedBy: voidedBy,
+    summary: `Voided Purchase Order ${poToVoid.poNumber} (₨ ${(poToVoid.totalLandedCost || 0).toLocaleString()})`,
+  });
 
   return {
     updatedProducts,
@@ -7032,8 +7859,28 @@ export function deletePurchaseOrderAndUpdateAll(
     updatedVendors,
     updatedLedger,
     updatedLedgerEntries: updatedLedger,
-    updatedPurchases
+    updatedPurchases,
+    updatedCashBook,
+    createdCashReversal,
+    auditLogEntry,
   };
+}
+
+/**
+ * Legacy wrapper: performs Void-and-Reverse instead of hard delete.
+ */
+export function deletePurchaseOrderAndUpdateAll(
+  poId: string,
+  currentPOs: PurchaseOrder[],
+  currentProducts: Product[],
+  currentVendors: Vendor[],
+  currentLedger: VendorLedgerEntry[],
+  rollbackStock: boolean = true,
+  currentPurchases?: Purchase[],
+  voidReason: string = 'Voided purchase order',
+  voidedBy: string = 'Admin'
+) {
+  return voidPurchaseOrderAndUpdateAll(poId, voidReason, voidedBy, currentPOs, currentProducts, currentVendors, currentLedger, rollbackStock, currentPurchases);
 }
 
 // ----------------------------------------------------
@@ -7142,14 +7989,45 @@ export function saveDemand(
   return { updatedDemands, savedDemand };
 }
 
-export function deleteDemand(
+export function voidDemand(
   demandId: string,
+  voidReason: string = 'Voided customer demand',
+  voidedBy: string = 'Admin',
   existingDemands?: Demand[]
 ): { updatedDemands: Demand[] } {
   const currentDemands = existingDemands || getStoredDemands();
-  const updatedDemands = currentDemands.filter(d => d.id !== demandId);
+  const now = new Date().toISOString();
+  const target = currentDemands.find(d => d.id === demandId);
+  const updatedDemands = currentDemands.map(d =>
+    d.id === demandId && !d.isVoided
+      ? { ...d, isVoided: true, voidedAt: now, voidedBy, voidReason, status: 'cancelled' as DemandStatus, cancellationReason: voidReason, updatedAt: now }
+      : d
+  );
   saveStoredDemands(updatedDemands);
+  if (target && !target.isVoided) {
+    appendSystemAuditLog({
+      action: 'void',
+      entityType: 'demand',
+      entityId: target.id,
+      referenceNumber: target.demandNumber || target.id,
+      partyName: target.customerName,
+      amount: (Number(target.targetPrice) || 0) * (Number(target.quantity) || 1),
+      cashImpact: 0,
+      reason: voidReason,
+      performedBy: voidedBy,
+      summary: `Voided Customer Demand ${target.demandNumber || target.id} (${target.itemName})`,
+    });
+  }
   return { updatedDemands };
+}
+
+export function deleteDemand(
+  demandId: string,
+  existingDemands?: Demand[],
+  voidReason: string = 'Voided customer demand',
+  voidedBy: string = 'Admin'
+): { updatedDemands: Demand[] } {
+  return voidDemand(demandId, voidReason, voidedBy, existingDemands);
 }
 
 export function updateDemandStatus(
@@ -7270,15 +8148,543 @@ export function saveExpense(
   return { updatedExpenses, savedExpense };
 }
 
+export function voidExpense(
+  expenseId: string,
+  voidReason: string = 'Voided operating expense',
+  voidedBy: string = 'Admin',
+  existingExpenses?: Expense[],
+  currentCashBook?: CashBookEntry[]
+): {
+  updatedExpenses: Expense[];
+  updatedCashBook: CashBookEntry[];
+  createdCashReversal?: CashBookEntry;
+  auditLogEntry?: SystemAuditLog;
+} {
+  const currentExpenses = existingExpenses || getStoredExpenses();
+  const cashBookList = currentCashBook || getStoredCashBookEntries();
+  const target = currentExpenses.find(e => e.id === expenseId);
+  if (!target || target.isVoided) {
+    return { updatedExpenses: currentExpenses, updatedCashBook: cashBookList };
+  }
+
+  const now = new Date().toISOString();
+  const updatedExpenses = currentExpenses.map(e =>
+    e.id === expenseId
+      ? { ...e, isVoided: true, voidedAt: now, voidedBy, voidReason, updatedAt: now }
+      : e
+  );
+  saveStoredExpenses(updatedExpenses);
+
+  const expAmount = Number(target.amount) || 0;
+  let updatedCashBook = [...cashBookList];
+  let createdCashReversal: CashBookEntry | undefined;
+
+  if (expAmount > 0) {
+    const ch = resolveChannelFromMethodLocal(target.paymentMethod);
+    createdCashReversal = {
+      id: `CBR-REV-EXP-${Date.now()}`,
+      entryNumber: getNextCashBookNumber(updatedCashBook),
+      date: now,
+      entryType: 'void_reversal',
+      classification: 'void_reversal',
+      affectsProfit: false,
+      direction: 'in',
+      amount: expAmount,
+      channel: ch,
+      paymentMethod: target.paymentMethod || 'Cash',
+      partyName: target.paidTo || target.category,
+      sourceEntityType: 'expense',
+      sourceEntityId: target.id,
+      reversesId: target.id,
+      isReversal: true,
+      voidReason,
+      title: `Void Expense ${target.expenseNumber || target.id}: ${target.title}`,
+      notes: `Reversed operating expense • Reason: ${voidReason}`,
+      createdBy: voidedBy,
+      createdAt: now,
+      updatedAt: now,
+    };
+    updatedCashBook = [createdCashReversal, ...updatedCashBook];
+    saveStoredCashBookEntries(updatedCashBook);
+  }
+
+  const auditLogEntry = appendSystemAuditLog({
+    action: 'void',
+    entityType: 'expense',
+    entityId: target.id,
+    referenceNumber: target.expenseNumber || target.id,
+    partyName: target.paidTo || target.title,
+    amount: expAmount,
+    cashImpact: createdCashReversal ? expAmount : 0,
+    drawerImpact: createdCashReversal && createdCashReversal.channel === 'cash_drawer' ? expAmount : 0,
+    bankImpact: createdCashReversal && createdCashReversal.channel === 'bank' ? expAmount : 0,
+    reason: voidReason,
+    reversalId: createdCashReversal?.id,
+    performedBy: voidedBy,
+    summary: `Voided Expense ${target.expenseNumber || target.id} (${target.title} - ₨ ${expAmount.toLocaleString()})`,
+  });
+
+  return {
+    updatedExpenses,
+    updatedCashBook,
+    createdCashReversal,
+    auditLogEntry,
+  };
+}
+
 export function deleteExpense(
   expenseId: string,
-  existingExpenses?: Expense[]
-): { updatedExpenses: Expense[] } {
-  const currentExpenses = existingExpenses || getStoredExpenses();
-  const updatedExpenses = currentExpenses.filter(e => e.id !== expenseId);
-  saveStoredExpenses(updatedExpenses);
-  return { updatedExpenses };
+  existingExpenses?: Expense[],
+  voidReason: string = 'Voided operating expense',
+  voidedBy: string = 'Admin'
+) {
+  return voidExpense(expenseId, voidReason, voidedBy, existingExpenses);
 }
+
+// ============================================================================
+// ROZNAMCHA (SINGLE-SOURCE CASH BOOK), DAILY CLOSING & SYSTEM AUDIT LOG
+// ============================================================================
+
+export function resolveChannelFromMethodLocal(paymentMethod?: string): CashChannel {
+  const m = (paymentMethod || '').trim().toLowerCase();
+  if (
+    m.includes('bank') ||
+    m.includes('transfer') ||
+    m.includes('cheque') ||
+    m.includes('check') ||
+    m.includes('online') ||
+    m.includes('card') ||
+    m.includes('jazzcash') ||
+    m.includes('easypaisa') ||
+    m.includes('sadapay') ||
+    m.includes('nayapay')
+  ) {
+    return 'bank';
+  }
+  return 'cash_drawer';
+}
+
+export function getStoredCashBookEntries(): CashBookEntry[] {
+  try {
+    const raw = localStorage.getItem(CASH_BOOK_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (err) {
+    console.error('Error reading cash book entries:', err);
+    return [];
+  }
+}
+
+export function saveStoredCashBookEntries(entries: CashBookEntry[]): void {
+  debouncedLocalStorageSet(CASH_BOOK_KEY, entries);
+}
+
+export function getNextCashBookNumber(entries?: CashBookEntry[]): string {
+  const list = entries || getStoredCashBookEntries();
+  let maxNum = 1000;
+  for (const e of list) {
+    const match = (e.entryNumber || '').match(/CBR-(\d+)/i);
+    if (match && match[1]) {
+      const n = parseInt(match[1], 10);
+      if (!isNaN(n) && n > maxNum) maxNum = n;
+    }
+  }
+  return `CBR-${maxNum + 1}`;
+}
+
+export function getStoredDailyClosings(): DailyClosing[] {
+  try {
+    const raw = localStorage.getItem(DAILY_CLOSINGS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (err) {
+    console.error('Error reading daily closings:', err);
+    return [];
+  }
+}
+
+export function saveStoredDailyClosings(closings: DailyClosing[]): void {
+  debouncedLocalStorageSet(DAILY_CLOSINGS_KEY, closings);
+}
+
+export function getNextDailyClosingNumber(closings?: DailyClosing[]): string {
+  const list = closings || getStoredDailyClosings();
+  let maxNum = 1000;
+  for (const c of list) {
+    const match = (c.closingNumber || '').match(/CLS-(\d+)/i);
+    if (match && match[1]) {
+      const n = parseInt(match[1], 10);
+      if (!isNaN(n) && n > maxNum) maxNum = n;
+    }
+  }
+  return `CLS-${maxNum + 1}`;
+}
+
+export function getStoredSystemAuditLogs(): SystemAuditLog[] {
+  try {
+    const raw = localStorage.getItem(SYSTEM_AUDIT_LOGS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (err) {
+    console.error('Error reading system audit logs:', err);
+    return [];
+  }
+}
+
+export function saveStoredSystemAuditLogs(logs: SystemAuditLog[]): void {
+  debouncedLocalStorageSet(SYSTEM_AUDIT_LOGS_KEY, logs);
+}
+
+export function appendSystemAuditLog(
+  entry: Omit<SystemAuditLog, 'id' | 'timestamp'> & { id?: string; timestamp?: string },
+  currentLogs?: SystemAuditLog[]
+): SystemAuditLog {
+  const existing = currentLogs || getStoredSystemAuditLogs();
+  const created: SystemAuditLog = {
+    ...entry,
+    id: entry.id || `AUD-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: entry.timestamp || new Date().toISOString(),
+  };
+  const updated = [created, ...existing];
+  saveStoredSystemAuditLogs(updated);
+  return created;
+}
+
+export function recordCashBookEntryAndAudit(
+  entryData: Omit<CashBookEntry, 'id' | 'entryNumber' | 'createdAt' | 'updatedAt'> & { id?: string; entryNumber?: string },
+  currentEntries?: CashBookEntry[],
+  performedBy: string = 'Admin'
+): {
+  savedEntry: CashBookEntry;
+  updatedEntries: CashBookEntry[];
+  auditLogEntry: SystemAuditLog;
+} {
+  const list = currentEntries || getStoredCashBookEntries();
+  const now = new Date().toISOString();
+  const isUpdate = Boolean(entryData.id && list.some(e => e.id === entryData.id));
+
+  let savedEntry: CashBookEntry;
+  let updatedEntries: CashBookEntry[];
+
+  if (isUpdate) {
+    const existing = list.find(e => e.id === entryData.id)!;
+    savedEntry = {
+      ...existing,
+      ...entryData,
+      id: existing.id,
+      entryNumber: existing.entryNumber,
+      amount: Math.max(0, Number(entryData.amount) || 0),
+      updatedAt: now,
+    };
+    updatedEntries = list.map(e => (e.id === existing.id ? savedEntry : e));
+  } else {
+    savedEntry = {
+      ...entryData,
+      id: entryData.id || `CB-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      entryNumber: entryData.entryNumber || getNextCashBookNumber(list),
+      amount: Math.max(0, Number(entryData.amount) || 0),
+      createdAt: (entryData as any).createdAt || now,
+      updatedAt: now,
+    } as CashBookEntry;
+    updatedEntries = [savedEntry, ...list];
+  }
+
+  saveStoredCashBookEntries(updatedEntries);
+
+  const isContra = savedEntry.entryType === 'transfer_drawer_to_bank' || savedEntry.entryType === 'transfer_bank_to_drawer';
+  const drawerDelta = isContra
+    ? (savedEntry.entryType === 'transfer_bank_to_drawer' ? savedEntry.amount : -savedEntry.amount)
+    : savedEntry.channel === 'cash_drawer'
+      ? (savedEntry.direction === 'in' ? savedEntry.amount : -savedEntry.amount)
+      : 0;
+  const bankDelta = isContra
+    ? (savedEntry.entryType === 'transfer_drawer_to_bank' ? savedEntry.amount : -savedEntry.amount)
+    : savedEntry.channel === 'bank'
+      ? (savedEntry.direction === 'in' ? savedEntry.amount : -savedEntry.amount)
+      : 0;
+
+  const auditLogEntry = appendSystemAuditLog({
+    action: isUpdate ? 'update' : 'create',
+    entityType: 'cash_book',
+    entityId: savedEntry.id,
+    referenceNumber: savedEntry.entryNumber,
+    partyName: savedEntry.partyName || savedEntry.title,
+    amount: savedEntry.amount,
+    cashImpact: drawerDelta + bankDelta,
+    drawerImpact: drawerDelta,
+    bankImpact: bankDelta,
+    reason: savedEntry.notes,
+    performedBy,
+    summary: `${isUpdate ? 'Updated' : 'Recorded'} Roznamcha entry ${savedEntry.entryNumber}: ${savedEntry.title} (₨ ${savedEntry.amount.toLocaleString()})`,
+  });
+
+  return { savedEntry, updatedEntries, auditLogEntry };
+}
+
+export function voidCashBookEntryAndReverse(
+  entryId: string,
+  voidReason: string = 'Voided Roznamcha cash entry',
+  voidedBy: string = 'Admin',
+  currentEntries?: CashBookEntry[]
+): {
+  updatedEntries: CashBookEntry[];
+  reversalEntry?: CashBookEntry;
+  auditLogEntry?: SystemAuditLog;
+} {
+  const list = currentEntries || getStoredCashBookEntries();
+  const target = list.find(e => e.id === entryId);
+  if (!target || target.isVoided || target.isReversal) {
+    return { updatedEntries: list };
+  }
+
+  const now = new Date().toISOString();
+  const isContra = target.entryType === 'transfer_drawer_to_bank' || target.entryType === 'transfer_bank_to_drawer';
+  const revType: CashBookEntry['entryType'] = isContra
+    ? (target.entryType === 'transfer_drawer_to_bank' ? 'transfer_bank_to_drawer' : 'transfer_drawer_to_bank')
+    : 'void_reversal';
+
+  const reversalEntry: CashBookEntry = {
+    id: `CB-REV-${target.id}-${Date.now()}`,
+    entryNumber: getNextCashBookNumber(list),
+    date: now,
+    entryType: revType,
+    classification: 'void_reversal',
+    affectsProfit: false,
+    direction: target.direction === 'in' ? 'out' : 'in',
+    amount: target.amount,
+    channel: target.channel,
+    fromChannel: target.toChannel,
+    toChannel: target.fromChannel,
+    paymentMethod: target.paymentMethod,
+    category: target.category,
+    partyName: target.partyName,
+    partyPhone: target.partyPhone,
+    linkedLoanId: target.linkedLoanId,
+    title: `VOID REVERSAL of ${target.entryNumber}: ${target.title}`,
+    notes: `Reversed via Void & Reverse • Reason: ${voidReason}`,
+    referenceNumber: target.referenceNumber,
+    sourceEntityType: 'cash_book',
+    sourceEntityId: target.id,
+    isReversal: true,
+    reversesId: target.id,
+    voidReason,
+    createdBy: voidedBy,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const updatedEntries = [
+    reversalEntry,
+    ...list.map(e =>
+      e.id === target.id
+        ? { ...e, isVoided: true, voidedAt: now, voidedBy, voidReason, reversedById: reversalEntry.id, updatedAt: now }
+        : e
+    ),
+  ];
+  saveStoredCashBookEntries(updatedEntries);
+
+  const drawerDelta = isContra
+    ? (reversalEntry.entryType === 'transfer_bank_to_drawer' ? reversalEntry.amount : -reversalEntry.amount)
+    : reversalEntry.channel === 'cash_drawer'
+      ? (reversalEntry.direction === 'in' ? reversalEntry.amount : -reversalEntry.amount)
+      : 0;
+  const bankDelta = isContra
+    ? (reversalEntry.entryType === 'transfer_drawer_to_bank' ? reversalEntry.amount : -reversalEntry.amount)
+    : reversalEntry.channel === 'bank'
+      ? (reversalEntry.direction === 'in' ? reversalEntry.amount : -reversalEntry.amount)
+      : 0;
+
+  const auditLogEntry = appendSystemAuditLog({
+    action: 'void',
+    entityType: 'cash_book',
+    entityId: target.id,
+    referenceNumber: target.entryNumber,
+    partyName: target.partyName || target.title,
+    amount: target.amount,
+    cashImpact: drawerDelta + bankDelta,
+    drawerImpact: drawerDelta,
+    bankImpact: bankDelta,
+    reason: voidReason,
+    reversalId: reversalEntry.id,
+    performedBy: voidedBy,
+    summary: `Voided Roznamcha ${target.entryNumber}: ${target.title} (₨ ${target.amount.toLocaleString()})`,
+  });
+
+  return { updatedEntries, reversalEntry, auditLogEntry };
+}
+
+export function recordDailyClosingAndAdjust(
+  closingInput: Omit<DailyClosing, 'id' | 'closingNumber' | 'createdAt' | 'updatedAt'>,
+  postVarianceAdjustment: boolean = false,
+  currentClosings?: DailyClosing[],
+  currentCashBook?: CashBookEntry[]
+): {
+  savedClosing: DailyClosing;
+  updatedClosings: DailyClosing[];
+  updatedCashBook: CashBookEntry[];
+  adjustmentEntry?: CashBookEntry;
+  auditLogEntry: SystemAuditLog;
+} {
+  const closingsList = currentClosings || getStoredDailyClosings();
+  let cashBookList = currentCashBook || getStoredCashBookEntries();
+  const now = new Date().toISOString();
+
+  const closingId = `CLS-${Date.now()}`;
+  const closingNumber = getNextDailyClosingNumber(closingsList);
+  let adjustmentEntry: CashBookEntry | undefined;
+
+  if (postVarianceAdjustment && Math.abs(closingInput.variance) > 0.01) {
+    const absVar = Math.round(Math.abs(closingInput.variance));
+    const isExcess = closingInput.variance > 0;
+    adjustmentEntry = {
+      id: `CB-CLS-ADJ-${Date.now()}`,
+      entryNumber: getNextCashBookNumber(cashBookList),
+      date: now,
+      entryType: 'closing_variance_adjustment',
+      classification: 'closing_adjustment',
+      affectsProfit: false,
+      direction: isExcess ? 'in' : 'out',
+      amount: absVar,
+      channel: 'cash_drawer',
+      paymentMethod: 'Cash',
+      title: `Daily Closing ${closingNumber} Cash ${isExcess ? 'Excess' : 'Shortage'} Adjustment`,
+      notes: `Auto-adjusted drawer to match physical count (${closingInput.date})${closingInput.notes ? ` • ${closingInput.notes}` : ''}`,
+      sourceEntityType: 'daily_closing',
+      sourceEntityId: closingId,
+      createdBy: closingInput.closedBy || 'Owner',
+      createdAt: now,
+      updatedAt: now,
+    };
+    cashBookList = [adjustmentEntry, ...cashBookList];
+    saveStoredCashBookEntries(cashBookList);
+  }
+
+  const savedClosing: DailyClosing = {
+    ...closingInput,
+    id: closingId,
+    closingNumber,
+    variancePosted: Boolean(adjustmentEntry),
+    varianceCashBookEntryId: adjustmentEntry?.id,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const updatedClosings = [savedClosing, ...closingsList];
+  saveStoredDailyClosings(updatedClosings);
+
+  const auditLogEntry = appendSystemAuditLog({
+    action: 'closing',
+    entityType: 'daily_closing',
+    entityId: savedClosing.id,
+    referenceNumber: savedClosing.closingNumber,
+    partyName: savedClosing.closedBy || 'Owner',
+    amount: savedClosing.physicalDrawerCount,
+    cashImpact: adjustmentEntry ? (adjustmentEntry.direction === 'in' ? adjustmentEntry.amount : -adjustmentEntry.amount) : 0,
+    drawerImpact: adjustmentEntry ? (adjustmentEntry.direction === 'in' ? adjustmentEntry.amount : -adjustmentEntry.amount) : 0,
+    bankImpact: 0,
+    reason: savedClosing.notes || `Physical Count ₨ ${savedClosing.physicalDrawerCount.toLocaleString()} vs Expected ₨ ${savedClosing.expectedDrawerClosing.toLocaleString()} (Variance: ₨ ${savedClosing.variance.toLocaleString()})`,
+    performedBy: savedClosing.closedBy || 'Owner',
+    summary: `Closed Day ${savedClosing.date} (${savedClosing.closingNumber}): Physical ₨ ${savedClosing.physicalDrawerCount.toLocaleString()}, Variance ₨ ${savedClosing.variance.toLocaleString()}`,
+  });
+
+  return {
+    savedClosing,
+    updatedClosings,
+    updatedCashBook: cashBookList,
+    adjustmentEntry,
+    auditLogEntry,
+  };
+}
+
+export function voidDailyClosingAndReverse(
+  closingId: string,
+  voidReason: string = 'Voided daily closing',
+  voidedBy: string = 'Admin',
+  currentClosings?: DailyClosing[],
+  currentCashBook?: CashBookEntry[]
+): {
+  updatedClosings: DailyClosing[];
+  updatedCashBook: CashBookEntry[];
+  auditLogEntry?: SystemAuditLog;
+} {
+  const list = currentClosings || getStoredDailyClosings();
+  let cashBookList = currentCashBook || getStoredCashBookEntries();
+  const target = list.find(c => c.id === closingId);
+  if (!target || target.isVoided) {
+    return { updatedClosings: list, updatedCashBook: cashBookList };
+  }
+
+  const now = new Date().toISOString();
+  const updatedClosings = list.map(c =>
+    c.id === closingId
+      ? { ...c, isVoided: true, voidedAt: now, voidedBy, voidReason, updatedAt: now }
+      : c
+  );
+  saveStoredDailyClosings(updatedClosings);
+
+  if (target.varianceCashBookEntryId) {
+    const revRes = voidCashBookEntryAndReverse(
+      target.varianceCashBookEntryId,
+      `Reversed adjustment from voided closing ${target.closingNumber}: ${voidReason}`,
+      voidedBy,
+      cashBookList
+    );
+    cashBookList = revRes.updatedEntries;
+  }
+
+  const auditLogEntry = appendSystemAuditLog({
+    action: 'void',
+    entityType: 'daily_closing',
+    entityId: target.id,
+    referenceNumber: target.closingNumber,
+    partyName: target.date,
+    amount: target.physicalDrawerCount,
+    cashImpact: 0,
+    reason: voidReason,
+    performedBy: voidedBy,
+    summary: `Voided Daily Closing ${target.closingNumber} (${target.date})`,
+  });
+
+  return { updatedClosings, updatedCashBook: cashBookList, auditLogEntry };
+}
+
+export function voidProduct(
+  productId: string,
+  voidReason: string = 'Archived / Discontinued SKU',
+  voidedBy: string = 'Admin',
+  currentProducts: Product[]
+): { updatedProducts: Product[]; auditLogEntry?: SystemAuditLog } {
+  const target = currentProducts.find(p => p.id === productId);
+  if (!target || target.isVoided) {
+    return { updatedProducts: currentProducts };
+  }
+  const now = new Date().toISOString();
+  const updatedProducts = currentProducts.map(p =>
+    p.id === productId
+      ? { ...p, isVoided: true, voidedAt: now, voidedBy, voidReason, updatedAt: now }
+      : p
+  );
+  saveStoredProducts(updatedProducts);
+
+  const auditLogEntry = appendSystemAuditLog({
+    action: 'void',
+    entityType: 'product',
+    entityId: target.id,
+    referenceNumber: target.internalId || target.id,
+    partyName: target.name,
+    amount: (Number(target.stockQuantity) || 0) * (Number(target.costPrice) || 0),
+    cashImpact: 0,
+    reason: voidReason,
+    performedBy: voidedBy,
+    summary: `Voided / Archived Product ${target.internalId} - ${target.name}`,
+  });
+
+  return { updatedProducts, auditLogEntry };
+}
+
 
 
 

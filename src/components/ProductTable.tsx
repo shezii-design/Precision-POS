@@ -239,25 +239,25 @@ export const ProductTable: React.FC<ProductTableProps> = React.memo(({
 
                           {velocity.velocityTier === 'fast' && (
                             <span className="text-[11px] text-slate-600 font-bold">
-                              {velocity.unitsLast30Days} sold/30d • {velocity.stockDaysOfCover < 1000 ? `${Math.round(velocity.stockDaysOfCover)}d cover` : 'Good'}
+                              {velocity.salesCountLast90Days} sales/90d • {velocity.daysSinceLastSale}d ago
                             </span>
                           )}
 
                           {velocity.velocityTier === 'dead' && (
                             <span className="text-[11px] text-purple-700 font-black font-mono">
-                              Idle: ₨ {formatPKR(velocity.tiedUpCapital)}
+                              {velocity.daysSinceLastSale !== null ? `${velocity.daysSinceLastSale}d inactive` : 'Never Sold'} • ₨ {formatPKR(velocity.tiedUpCapital)}
                             </span>
                           )}
 
                           {velocity.velocityTier === 'slow' && (
                             <span className="text-[11px] text-amber-800 font-semibold">
-                              {velocity.daysSinceLastSale ? `Last: ${velocity.daysSinceLastSale}d ago` : 'Rare'} • {velocity.stockDaysOfCover < 1000 ? `${Math.round(velocity.stockDaysOfCover)}d` : ''}
+                              Last: {velocity.daysSinceLastSale}d ago (91–180d)
                             </span>
                           )}
 
                           {velocity.velocityTier === 'moderate' && (
                             <span className="text-[11px] text-slate-600 font-semibold">
-                              {velocity.unitsLast30Days} sold/mo • ~{Math.round(velocity.stockDaysOfCover)}d
+                              {velocity.salesCountLast90Days} sales/90d • {velocity.daysSinceLastSale}d ago
                             </span>
                           )}
 
