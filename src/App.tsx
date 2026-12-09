@@ -4164,6 +4164,8 @@ export default function App() {
         onClose={() => setShowInvoiceModal(false)}
         sale={activeSaleForInvoice}
         pricingSettings={pricingSettings}
+        customers={customers}
+        customerLedger={customerLedger}
         onRecordPayment={isActionAllowed(currentEmployee, 'canCreateSales') ? (sale) => {
           if (sale.isVendorSale && sale.vendorId) {
             handleOpenCashModal(sale.vendorId, null, undefined, 'cash_received', sale.id);

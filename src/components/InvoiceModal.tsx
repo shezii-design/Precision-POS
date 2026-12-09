@@ -1,8 +1,8 @@
 import React, { useRef, useMemo } from 'react';
-import { CustomerReturn, GlobalPricingSettings, Sale, SaleItem } from '../types';
+import { Customer, CustomerLedgerEntry, CustomerReturn, GlobalPricingSettings, Sale, SaleItem } from '../types';
 import { formatPKR } from '../services/pricing';
 import { formatItemInvoiceName } from '../services/sales';
-import { getStoredPricingSettings, isMatchingSaleId, isMatchingReturnItem } from '../services/storage';
+import { getStoredPricingSettings, isMatchingSaleId, isMatchingReturnItem, calculateCustomerNetBalance, getStoredSales, getStoredCustomerLedger } from '../services/storage';
 import { printDomElement } from '../services/print';
 import { 
   Printer, 
@@ -29,6 +29,8 @@ interface InvoiceModalProps {
   sale: Sale | null;
   customerReturns?: CustomerReturn[];
   pricingSettings?: GlobalPricingSettings;
+  customers?: Customer[];
+  customerLedger?: CustomerLedgerEntry[];
   onSavePdfEdits?: (saleId: string, edits: Record<string, string>) => void;
   onRecordPayment?: (sale: Sale) => void;
 }
@@ -39,6 +41,8 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   sale,
   customerReturns = [],
   pricingSettings,
+  customers = [],
+  customerLedger = [],
   onSavePdfEdits,
   onRecordPayment,
 }) => {
@@ -52,6 +56,23 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   const [activeTab, setActiveTab] = React.useState('original');
   const [isEditMode, setIsEditMode] = React.useState(false);
   const [edits, setEdits] = React.useState<Record<string, string>>({});
+  const [showCustomerBalance, setShowCustomerBalance] = React.useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('kfh_invoice_show_customer_balance');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+
+  const handleToggleCustomerBalance = (checked: boolean) => {
+    setShowCustomerBalance(checked);
+    try {
+      localStorage.setItem('kfh_invoice_show_customer_balance', String(checked));
+    } catch {
+      // ignore storage quota errors
+    }
+  };
   
   React.useEffect(() => {
     if (sale?.pdfEdits) {
@@ -124,6 +145,87 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
     return [];
   }, [sale, customerReturns]);
 
+  const totalReturnedAmount = useMemo(() => {
+    if (!sale) return 0;
+    return typeof sale.totalReturnedAmount === 'number' && sale.totalReturnedAmount > 0
+      ? sale.totalReturnedAmount
+      : linkedReturns.reduce((sum, r) => sum + (Number(r.totalRefundAmount) || 0), 0);
+  }, [sale, linkedReturns]);
+
+  const hasReturns = useMemo(() => {
+    if (!sale) return false;
+    return (sale.hasReturns ?? false) || totalReturnedAmount > 0 || linkedReturns.length > 0;
+  }, [sale, totalReturnedAmount, linkedReturns]);
+
+  const netInvoiceAmount = useMemo(() => {
+    if (!sale) return 0;
+    return hasReturns 
+      ? Math.max(0, typeof sale.netAmount === 'number' ? sale.netAmount : (sale.totalAmount - totalReturnedAmount))
+      : sale.totalAmount;
+  }, [sale, hasReturns, totalReturnedAmount]);
+
+  const netBalanceDue = useMemo(() => {
+    if (!sale) return 0;
+    return (sale.balanceDue > 0 || sale.paymentType === 'credit' || sale.paymentType === 'partial')
+      ? Math.max(0, netInvoiceAmount - (Number(sale.amountReceived) || 0))
+      : 0;
+  }, [sale, netInvoiceAmount]);
+
+  // Find matching customer in records
+  const matchedCustomer = useMemo(() => {
+    if (!sale || !customers || customers.length === 0) return null;
+    const sNameNorm = (sale.customerName || '').trim().toLowerCase();
+    if (!sNameNorm || sNameNorm === 'walk-in customer') return null;
+    return customers.find(c => 
+      c.id === sale.customerId || 
+      (c.name && c.name.trim().toLowerCase() === sNameNorm)
+    );
+  }, [sale, customers]);
+
+  // Calculate customer prior balance & new balance
+  const customerBalanceSummary = useMemo(() => {
+    if (!matchedCustomer || !sale) return null;
+    const allSales = getStoredSales();
+    const allLedger = (customerLedger && customerLedger.length > 0) ? customerLedger : getStoredCustomerLedger();
+    const currentBalance = calculateCustomerNetBalance(
+      matchedCustomer.id,
+      matchedCustomer.openingBalance || 0,
+      allSales,
+      allLedger,
+      matchedCustomer.name
+    );
+
+    const isSaleRecorded = !sale.isVoided && !sale.isReversal && (
+      allSales.some(s => !s.isVoided && !s.isReversal && s.id === sale.id) ||
+      allLedger.some(e => !e.isVoided && !e.isReversal && (e.referenceId === sale.id || e.billNumber === sale.id))
+    );
+
+    const effectiveInvoiceDue = sale.isVoided ? 0 : netBalanceDue;
+    let priorBalance = currentBalance;
+    let newBalance = currentBalance;
+
+    if (effectiveInvoiceDue > 0) {
+      if (isSaleRecorded) {
+        // Sale is already included in calculateCustomerNetBalance(allSales, allLedger)
+        priorBalance = currentBalance - effectiveInvoiceDue;
+        newBalance = currentBalance;
+      } else {
+        // Draft/unsaved sale not yet included in allSales or allLedger
+        priorBalance = currentBalance;
+        newBalance = currentBalance + effectiveInvoiceDue;
+      }
+    } else {
+      priorBalance = currentBalance;
+      newBalance = currentBalance;
+    }
+
+    return {
+      priorBalance,
+      invoiceBalanceDue: effectiveInvoiceDue,
+      newBalance,
+    };
+  }, [matchedCustomer, customerLedger, sale, netBalanceDue]);
+
   if (!isOpen || !sale) return null;
 
   // Calculate per-item return metrics
@@ -154,19 +256,6 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
       isPartiallyReturned: netQty > 0 && returnedQty > 0,
     };
   };
-
-  const totalReturnedAmount = typeof sale.totalReturnedAmount === 'number' && sale.totalReturnedAmount > 0
-    ? sale.totalReturnedAmount
-    : linkedReturns.reduce((sum, r) => sum + (Number(r.totalRefundAmount) || 0), 0);
-
-  const hasReturns = (sale.hasReturns ?? false) || totalReturnedAmount > 0 || linkedReturns.length > 0;
-  const netInvoiceAmount = hasReturns 
-    ? Math.max(0, typeof sale.netAmount === 'number' ? sale.netAmount : (sale.totalAmount - totalReturnedAmount))
-    : sale.totalAmount;
-
-  const netBalanceDue = (sale.balanceDue > 0 || sale.paymentType === 'credit' || sale.paymentType === 'partial')
-    ? Math.max(0, netInvoiceAmount - (Number(sale.amountReceived) || 0))
-    : 0;
 
   const formattedDate = new Date(sale.date || sale.createdAt).toLocaleDateString('en-PK', {
     day: 'numeric',
@@ -304,6 +393,26 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
     <div class="totals-row" style="margin-top:8px;"><span>Amount Received:</span><span>${formatPKR(sale.amountReceived)}</span></div>
     ${netBalanceDue > 0 ? `<div class="totals-row" style="color:#dc2626;font-weight:bold;"><span>Balance Due (Credit):</span><span>${formatPKR(netBalanceDue)}</span></div>` : ''}
     ${sale.changeGiven > 0 ? `<div class="totals-row" style="color:#16a34a;font-weight:bold;"><span>Change Returned:</span><span>${formatPKR(sale.changeGiven)}</span></div>` : ''}
+    ${(customerBalanceSummary && showCustomerBalance) ? `
+      <div style="margin-top:12px;padding-top:10px;border-top:1px dashed #cbd5e1;font-size:12px;">
+        <div style="font-weight:800;text-transform:uppercase;font-size:10px;color:#334155;margin-bottom:6px;display:flex;justify-content:space-between;">
+          <span>Customer Account Balance</span>
+          <span>${matchedCustomer?.name || ''}</span>
+        </div>
+        <div class="totals-row">
+          <span>Previous Balance:</span>
+          <span><strong>${formatPKR(Math.abs(customerBalanceSummary.priorBalance))} ${customerBalanceSummary.priorBalance > 0 ? '(Receivable)' : customerBalanceSummary.priorBalance < 0 ? '(Payable)' : '(Settled)'}</strong></span>
+        </div>
+        <div class="totals-row">
+          <span>This Invoice Due:</span>
+          <span style="color:${customerBalanceSummary.invoiceBalanceDue > 0 ? '#dc2626' : '#16a34a'};font-weight:bold;">${formatPKR(customerBalanceSummary.invoiceBalanceDue)} ${customerBalanceSummary.invoiceBalanceDue > 0 ? '(Receivable)' : '(Paid)'}</span>
+        </div>
+        <div class="totals-row" style="border-top:1px solid #cbd5e1;padding-top:6px;margin-top:6px;font-weight:800;font-size:13px;">
+          <span>New Total Balance:</span>
+          <span style="color:${customerBalanceSummary.newBalance > 0 ? '#dc2626' : customerBalanceSummary.newBalance < 0 ? '#15803d' : '#0f172a'};">${formatPKR(Math.abs(customerBalanceSummary.newBalance))} ${customerBalanceSummary.newBalance > 0 ? '(Receivable)' : customerBalanceSummary.newBalance < 0 ? '(Payable)' : '(Settled)'}</span>
+        </div>
+      </div>
+    ` : ''}
   </div>
 
   <div class="footer">
@@ -723,6 +832,33 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                   <span>{formatPKR(sale.changeGiven)}</span>
                 </div>
               )}
+
+              {customerBalanceSummary && showCustomerBalance && (
+                <div className="mt-3 pt-3 border-t border-slate-300 bg-slate-100 p-2.5 rounded-xl space-y-1.5 text-[11px]">
+                  <div className="font-black text-slate-900 uppercase tracking-wider text-[10px] flex items-center justify-between">
+                    <span>Customer Account Balance</span>
+                    <span className="text-emerald-700 font-bold">{matchedCustomer?.name}</span>
+                  </div>
+                  <div className="flex justify-between items-center text-slate-600">
+                    <span>Previous Balance:</span>
+                    <span className={`font-mono font-bold ${customerBalanceSummary.priorBalance > 0 ? 'text-red-700' : customerBalanceSummary.priorBalance < 0 ? 'text-emerald-700' : 'text-slate-800'}`}>
+                      {formatPKR(Math.abs(customerBalanceSummary.priorBalance))} {customerBalanceSummary.priorBalance > 0 ? '(Receivable)' : customerBalanceSummary.priorBalance < 0 ? '(Payable)' : '(Settled)'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between items-center text-slate-600">
+                    <span>This Invoice Due:</span>
+                    <span className={`font-mono font-bold ${customerBalanceSummary.invoiceBalanceDue > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+                      {formatPKR(customerBalanceSummary.invoiceBalanceDue)} {customerBalanceSummary.invoiceBalanceDue > 0 ? '(Receivable)' : '(Paid)'}
+                    </span>
+                  </div>
+                  <div className="border-t border-slate-200 pt-1.5 flex justify-between items-center font-black text-slate-900 text-xs">
+                    <span>New Total Balance:</span>
+                    <span className={`font-mono text-sm ${customerBalanceSummary.newBalance > 0 ? 'text-red-700' : customerBalanceSummary.newBalance < 0 ? 'text-emerald-700' : 'text-slate-800'}`}>
+                      {formatPKR(Math.abs(customerBalanceSummary.newBalance))} {customerBalanceSummary.newBalance > 0 ? '(Receivable)' : customerBalanceSummary.newBalance < 0 ? '(Payable)' : '(Settled)'}
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
@@ -738,29 +874,44 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
         </div>
 
         {/* Modal Bottom Footer (Hidden on Print) */}
-        <div className="bg-slate-200 border-t border-slate-200 px-6 py-3.5 flex justify-end gap-3 print:hidden">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-bold rounded-xl transition-colors cursor-pointer"
-          >
-            Close
-          </button>
-          {activeTab === 'print' && (<button
-            type="button"
-            onClick={handleToggleEdit}
-            className={`px-4 py-2 ${isEditMode ? 'bg-blue-600 hover:bg-blue-700 text-white' : 'bg-slate-200 hover:bg-slate-300 text-slate-700'} text-xs font-bold rounded-xl transition-colors cursor-pointer`}
-          >
-            {isEditMode ? 'Save & Lock PDF Edits' : 'Edit Invoice (For Print)'}
-          </button>)}
-          <button
-            type="button"
-            onClick={handlePrint}
-            className="px-5 py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-xl shadow-md transition-colors flex items-center gap-1.5 cursor-pointer"
-          >
-            <Printer className="w-4 h-4" />
-            Print Receipt
-          </button>
+        <div className="bg-slate-200 border-t border-slate-200 px-6 py-3.5 flex flex-wrap items-center justify-between gap-3 print:hidden">
+          <div>
+            {customerBalanceSummary && (
+              <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={showCustomerBalance}
+                  onChange={(e) => handleToggleCustomerBalance(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300 text-red-600 focus:ring-red-500 cursor-pointer"
+                />
+                <span>Show Customer Balance on Invoice (Print & Save)</span>
+              </label>
+            )}
+          </div>
+          <div className="flex items-center justify-end gap-3 ml-auto">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-bold rounded-xl transition-colors cursor-pointer"
+            >
+              Close
+            </button>
+            {activeTab === 'print' && (<button
+              type="button"
+              onClick={handleToggleEdit}
+              className={`px-4 py-2 ${isEditMode ? 'bg-blue-600 hover:bg-blue-700 text-white' : 'bg-slate-200 hover:bg-slate-300 text-slate-700'} text-xs font-bold rounded-xl transition-colors cursor-pointer`}
+            >
+              {isEditMode ? 'Save & Lock PDF Edits' : 'Edit Invoice (For Print)'}
+            </button>)}
+            <button
+              type="button"
+              onClick={handlePrint}
+              className="px-5 py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-xl shadow-md transition-colors flex items-center gap-1.5 cursor-pointer"
+            >
+              <Printer className="w-4 h-4" />
+              Print Receipt
+            </button>
+          </div>
         </div>
       </div>
     </div>
